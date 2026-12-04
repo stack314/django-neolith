@@ -140,6 +140,9 @@ def test_the_attached_host_reads_no_secret_and_no_address(
     project: Path, env: Mapping[str, str]
 ) -> None:
     only = {"EXAMPLE_DATA": env["EXAMPLE_DATA"]}
+    text = (project / "hosts" / "one_host.py").read_text(encoding="utf-8")
+    assert "EXAMPLE_LENDING_SECRET" not in text
+    assert "EXAMPLE_CATALOG_URL" not in text
     apps = HOSTS["hosts.one_host"]
     for name in ("check", "migrate"):
         done = serving.once(
@@ -163,8 +166,8 @@ def test_the_lending_host_names_the_catalog_address_when_it_is_missing(
 # docs/releasing.md, the version pull request: the words and the version the
 # runbook's `git grep` searches for. The example's guide names none.
 _VERSION_WORDS = re.compile(
-    r"(?<![\w-])(alpha|beta|--pre|no release yet|Development Status|draft 0\.1)"
-    r"(?![\w-])",
+    r"(?<!\w)(alpha|beta|--pre|no release yet|Development Status|draft 0\.1)"
+    r"(?!\w)",
     re.IGNORECASE,
 )
 # A pre-release version, as the release before this one is written.
