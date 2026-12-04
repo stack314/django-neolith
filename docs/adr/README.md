@@ -51,4 +51,4 @@ Questions not yet decided are in [open-questions.md](../open-questions.md).
 | [0034](0034-two-aliases-on-one-database-are-refused-without-their-connection-settings.md) | Two aliases on one database are refused by name and rule, without their connection settings | Accepted |
 | [0035](0035-the-boundary-check-reads-every-name-python-imports.md) | The boundary check reads every file whose name Python's import system reaches, an identifier or not | Accepted |
 | [0036](0036-set-up-gives-no-hint-that-assumes-a-call-for-an-identity-it-removes.md) | Set-up gives no hint that assumes a call for an identity Resolve tells the deployer to remove | Accepted |
-| [0037](0037-the-example-apps-show-a-change-of-mode.md) | The example apps show a change of mode: one project in `examples/`, run as separate hosts by the implementation's own tests, verifies OVR-4 and OVR-5, and `over_http` stays private in 0.1 | Proposed |
+| [0037](0037-the-example-apps-show-a-change-of-mode.md) | The example apps show a change of mode: one project in `examples/`, run as separate hosts by the implementation's own tests, verifies OVR-4 and OVR-5, and `over_http` stays private in 0.1 | Accepted |

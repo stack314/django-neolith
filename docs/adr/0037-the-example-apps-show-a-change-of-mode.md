@@ -1,6 +1,7 @@
 # 0037. The example apps show a change of mode: one project in `examples/`, run as separate hosts by the implementation's own tests, verifies OVR-4 and OVR-5, and `over_http` stays private in 0.1
 
-- **Status:** Proposed
+- **Status:** Accepted
+- **Accepted:** 2026-12-04
 - **Date:** 2026-11-26
 - **Accepted by:** the pull request that carries the first code built on it. In #15's plan that is step 8's task 4, which adds `examples/` and its boundary check.
 - **Narrows:** [0032](0032-the-conformance-suite-runs-each-case-once-per-transport.md) (the `suite` member of Decision 9's run, Decision 3 here). When this record is accepted, 0032 gains `Narrowed by 0037 (Decision 3)` under its status (D2); nothing else in it changes.
