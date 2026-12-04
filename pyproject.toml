@@ -100,6 +100,7 @@ include = [
     "/.github",
     "/src/neolith",
     "/tests",
+    "/examples",
     "/scripts",
     "/spec",
     "/docs",
@@ -149,7 +150,7 @@ filterwarnings = [
 [tool.ruff]
 line-length = 88
 target-version = "py312"
-src = ["src", "tests"]
+src = ["src", "tests", "examples"]
 # Python sources only: Markdown code blocks are illustrative sketches.
 extend-exclude = ["*.md"]
 
@@ -179,6 +180,7 @@ ignore = ["D205"]
 "scripts/**" = ["D1"]
 # Migrations are written by Django's makemigrations, as Django writes them.
 "tests/**/migrations/*" = ["RUF012"]
+"examples/**/migrations/*" = ["RUF012", "D"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
@@ -192,7 +194,7 @@ ban-relative-imports = "all"
 [tool.mypy]
 strict = true
 python_version = "3.12"
-files = ["src", "tests", "scripts"]
+files = ["src", "tests", "scripts", "examples"]
 warn_unreachable = true
 enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
 plugins = ["mypy_django_plugin.main"]
