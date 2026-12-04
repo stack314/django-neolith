@@ -791,17 +791,18 @@ def _opened_by(wrapper: Any) -> list[sqlite3.Connection]:  # noqa: ANN401
     it; the list is how Boot reaches it.
     """
     opened: list[sqlite3.Connection] = []
-
-    def factory(*args: Any, **kwargs: Any) -> sqlite3.Connection:  # noqa: ANN401
-        kwargs.pop("factory", None)  # connect() hands its own factory on
-        raw: sqlite3.Connection = sqlite3.connect(*args, **kwargs)
-        opened.append(raw)
-        return raw
-
     params = wrapper.get_connection_params
 
     def get_connection_params() -> dict[str, Any]:
         found: dict[str, Any] = params()
+        own = found.get("factory") or sqlite3.connect
+
+        def factory(*args: Any, **kwargs: Any) -> sqlite3.Connection:  # noqa: ANN401
+            kwargs.pop("factory", None)  # connect() hands its factory on
+            raw: sqlite3.Connection = own(*args, **kwargs)
+            opened.append(raw)
+            return raw
+
         found["factory"] = factory
         return found
 
