@@ -201,12 +201,15 @@ def test_one_app_code_attached_and_detached(tmp_path: Path) -> None:
 _NEOLITH = re.compile(r"\bneolith (check|migrate|run)\b")
 
 
-def _guide_lines() -> list[str]:
-    """The lines inside the guide's code blocks, in order."""
+def _guide_lines(text: str | None = None) -> list[str]:
+    """The lines inside the guide's code blocks, in order; a fence of any
+    form but a bare three backticks at the start of a line fails."""
     lines: list[str] = []
     inside = False
-    for line in GUIDE.read_text(encoding="utf-8").splitlines():
-        if line.startswith("```"):
+    for line in (text or GUIDE.read_text(encoding="utf-8")).splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            # A fence this reader does not parse could hide a command.
+            assert re.fullmatch(r"```[a-z]*", line), f"unread fence: {line!r}"
             inside = not inside
         elif inside:
             lines.append(line.strip())
@@ -268,6 +271,19 @@ def test_the_guide_runs_what_ci_runs() -> None:
     }
     named = set(re.findall(r"\bhosts\.([a-z_]+)", GUIDE.read_text(encoding="utf-8")))
     assert named == modules
+
+
+@pytest.mark.parametrize(
+    "fence",
+    ["  ```", "~~~", "    ```", "````"],
+    ids=["indented", "tilde", "in a list item", "four backticks"],
+)
+def test_a_fence_the_reader_does_not_parse_fails(fence: str) -> None:
+    command = "neolith run lending catalog --settings hosts.one_host"
+    closing = fence.strip()
+    with pytest.raises(AssertionError, match="unread fence"):
+        _guide_lines(f"text\n{fence}\n{command}\n{closing}\n")
+    assert _guide_lines(f"```\n{command}\n```\n") == [command]
 
 
 def test_a_command_the_guide_changes_is_noticed() -> None:

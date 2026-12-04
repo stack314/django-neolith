@@ -12,7 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- The conformance run of this repository conforms (roadmap step 8, [ADR 0037](docs/adr/0037-the-example-apps-show-a-change-of-mode.md)): a test that runs the example project attached and detached cites OVR-5, spec 00 joins the enforced documents, and spec 06 says that OVR-5 has no case and is verified by the implementation's own tests. The run's `suite.tests` hash now covers `examples/` as well as `tests/`, apart from `__pycache__` and `examples/.data`.
+- The conformance run of this repository conforms (roadmap step 8, [ADR 0037](docs/adr/0037-the-example-apps-show-a-change-of-mode.md)): a test that runs the example project attached and detached cites OVR-5, spec 00 joins the enforced documents, and spec 06 says that OVR-4 and OVR-5 have no case and are verified by the implementation's own tests. The run's `suite.tests` hash now covers `examples/` as well as `tests/`, apart from `__pycache__` and `examples/.data`.
 
 ## [0.1.0a4] - 2026-11-26
 
