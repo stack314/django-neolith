@@ -70,8 +70,8 @@ def _watch_sqlite_connections() -> Iterator[None]:
     """Every connection a test or the code under test opens goes through
     ``_Watched``; Django's SQLite backend opens its own through
     ``sqlite3.dbapi2``. A connection made by calling ``sqlite3.Connection``
-    itself, or through a ``connect`` imported before this runs, is not
-    watched."""
+    itself, through a ``connect`` imported before this runs, or with a
+    ``factory`` of the caller's own, is not watched."""
     sqlite3.connect = _watched_connect  # type: ignore[assignment]
     sqlite3.dbapi2.connect = _watched_connect  # type: ignore[assignment]
     try:
