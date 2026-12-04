@@ -50,6 +50,59 @@ neolith run lending --settings hosts.lending_alone --bind 127.0.0.1:8002
 
 The same two requests, to port 8002, give the same answers as above. The catalog host's log now shows each as a `POST /catalog/v1/...` request: the call went over HTTP. Stop catalog and `hold` answers 503 with `{"kind": "unavailable"}`.
 
+## Both at once: one host attached, the same app detached, and a host in front
+
+A host never calls an app both in-process and remotely, so running an app attached and detached at once is an arrangement of three hosts, which share one catalog database:
+
+- A, `hosts/primary.py`, holds both apps. Lending calls catalog in-process there, and the host also serves `catalog.v1` over HTTP, as every host serves the contracts it provides.
+- B, `hosts/catalog_alone.py`, is catalog alone, the host of the detached part, on the same database as A.
+- C, `hosts/front.py`, is lending alone. It lists A and B in `EXAMPLE_CATALOG_URLS`, in the order it prefers, under the routing policy `local-first`. Its log, on standard error, shows each routing and transport decision as a line starting `neolith: routing:`.
+
+The hosts share the key, which stays in `EXAMPLE_LENDING_SECRET` as in the detached part, and the data directory, which is `.data` here. Remove it first, so that the copies are as at the start, and migrate once, from A, before either starts:
+
+```
+neolith check catalog lending --settings hosts.primary
+neolith migrate catalog lending --settings hosts.primary
+```
+
+In three terminals, with the secret set in each. A and B run on ports 8000 and 8001; B is started as in the detached part, with `--bind 127.0.0.1:8001`, and A is:
+
+```
+neolith run catalog lending --settings hosts.primary --bind 127.0.0.1:8000
+```
+
+The third, C, names both:
+
+```
+export EXAMPLE_CATALOG_URLS=http://127.0.0.1:8000,http://127.0.0.1:8001
+neolith check lending --settings hosts.front
+neolith run lending --settings hosts.front --bind 127.0.0.1:8003
+```
+
+A request to A, port 8000, stays in-process: A logs no `POST /catalog/v1/...`. A `POST /holds/<isbn>` to C, port 8003, is served by A, which logs the `POST`. Now stop A. A `GET /titles/<isbn>` to C is answered through B, which shows A's hold, and C logs `trying provider 2` once: `find` is idempotent, so it moves to the next provider. A `POST /holds/<isbn>` to C answers 503 with `{"kind": "unavailable"}`, and C logs `is not idempotent, so the call is not moved`: `hold` may have run, and it does not move.
+
+**Moving catalog out of A.** A migration is a reorder of C's list, then dropping A from it, then dropping catalog from A. Stop C and start it again with B first, and a hold is served by B:
+
+```
+export EXAMPLE_CATALOG_URLS=http://127.0.0.1:8001,http://127.0.0.1:8000
+neolith run lending --settings hosts.front --bind 127.0.0.1:8003
+```
+
+Then C stops listing A. A list of one origin takes no policy, so the module leaves it out:
+
+```
+export EXAMPLE_CATALOG_URLS=http://127.0.0.1:8001
+neolith run lending --settings hosts.front --bind 127.0.0.1:8003
+```
+
+Now nothing lists A for catalog, and A can drop it. Stop A and run it as lending alone, under the same module, with B as its one provider:
+
+```
+neolith run lending --settings hosts.front --bind 127.0.0.1:8000
+```
+
+It answers through B, and so does C.
+
 ## What the example leaves out
 
 - A host never calls catalog both in-process and remotely: it hosts it or lists a provider for it, not both.

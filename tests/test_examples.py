@@ -1,5 +1,6 @@
 """The example project under ``examples/``, run as hosts of its own: one app
-code, attached in one host and detached in two (OVR-5; ADR 0037 Decision 1).
+code, attached in one host, detached in two, and both at once in three
+(OVR-5 and OVR-4; ADR 0037 Decision 1).
 
 This tests deployment, not contract behaviour, so it stands outside the shared
 contract suite that CONTRIBUTING T2 asks of contract behaviour: what is shown
@@ -50,7 +51,17 @@ LENDING: list[Command] = [
     ("check", ("lending",), "hosts.lending_alone"),
     ("run", ("lending",), "hosts.lending_alone"),
 ]
-COMMANDS: list[Command] = [*ATTACHED, *CATALOG, *LENDING]
+# Both at once (ADR 0031 Decision 3): A holds both apps and serves catalog, B is
+# catalog alone, C is lending alone and lists the two. A's migrate step is the
+# one that prepares the database A and B share; B's own is in CATALOG.
+BOTH: list[Command] = [
+    ("check", ("catalog", "lending"), "hosts.primary"),
+    ("migrate", ("catalog", "lending"), "hosts.primary"),
+    ("run", ("catalog", "lending"), "hosts.primary"),
+    ("check", ("lending",), "hosts.front"),
+    ("run", ("lending",), "hosts.front"),
+]
+COMMANDS: list[Command] = [*ATTACHED, *CATALOG, *LENDING, *BOTH]
 
 
 def app_hashes(project: Path) -> dict[str, str]:
@@ -196,6 +207,136 @@ def test_one_app_code_attached_and_detached(tmp_path: Path) -> None:
     for arguments in runs.arguments:
         assert secret not in " ".join(arguments)
     # The key is in no output.
+    assert secret not in runs.printed(*hosts)
+
+
+PRIDE = "9780141439518"  # two copies: the title the moves of the guide hold
+
+
+def test_front_keeps_the_hosts_own_warnings(tmp_path: Path) -> None:
+    """The ``LOGGING`` of ``hosts.front`` adds the routing lines and takes none
+    of the host's own away: a plain-HTTP origin that is not loopback is warned
+    of, as under ``hosts.lending_alone``."""
+    project = tmp_path / "examples"
+    shutil.copytree(
+        EXAMPLES, project, ignore=shutil.ignore_patterns("__pycache__", ".data")
+    )
+    key = {KEY_VARIABLE: secrets.token_urlsafe(32), "EXAMPLE_DATA": str(tmp_path)}
+    urls = "http://192.0.2.1:8000,http://192.0.2.2:8000"
+    done = serving.once(
+        "check",
+        ("lending",),
+        settings="hosts.front",
+        cwd=project,
+        env={**key, "EXAMPLE_CATALOG_URLS": urls},
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stderr.count("neolith.W002") == 2, done.stderr
+    assert key[KEY_VARIABLE] not in done.stdout + done.stderr
+
+
+def _count(host: serving.Host, text: str) -> int:
+    return sum(1 for _, line in host.lines if text in line)
+
+
+@pytest.mark.spec("OVR-4", "OVR-5")
+def test_both_at_once_moves_only_an_idempotent_call(tmp_path: Path) -> None:
+    project = tmp_path / "examples"
+    shutil.copytree(
+        EXAMPLES, project, ignore=shutil.ignore_patterns("__pycache__", ".data")
+    )
+    before = app_hashes(project)
+    secret = secrets.token_urlsafe(32)
+    data = {"EXAMPLE_DATA": str(tmp_path / "shared"), KEY_VARIABLE: secret}
+    runs = Runs(project)
+    hosts: list[serving.Host] = []
+
+    def front(urls: list[str]) -> serving.Host:
+        env = {**data, "EXAMPLE_CATALOG_URLS": ",".join(urls)}
+        runs.once(*BOTH[3], env)
+        host = runs.host(BOTH[4][1], BOTH[4][2], env)
+        hosts.append(host)
+        host.serving()
+        return host
+
+    try:
+        # One database for A and B, migrated once before either starts.
+        runs.once(*BOTH[0], data)
+        runs.once(*BOTH[1], data)
+        a = runs.host(BOTH[2][1], BOTH[2][2], data)
+        hosts.append(a)
+        a.serving()
+        b = runs.host(CATALOG[1][1], CATALOG[1][2], data)
+        hosts.append(b)
+        b.serving()
+        origin = {"A": f"http://127.0.0.1:{a.port}", "B": f"http://127.0.0.1:{b.port}"}
+        c = front([origin["A"], origin["B"]])
+
+        # A request to A stays in-process: A logs the request and no POST.
+        status, body = a.request("GET", f"/titles/{ISBN}")
+        assert (status, json.loads(body)["copies_free"]) == (200, 1)
+        a.wait_for(f"GET /titles/{ISBN}")
+
+        # A hold through C is served by A, which logs the POST.
+        status, body = c.request("POST", f"/holds/{ISBN}")
+        assert (status, json.loads(body)["copies_free"]) == (200, 0)
+        a.wait_for("POST /catalog/v1/hold")
+
+        # With A stopped, find moves to B, and B shows A's hold: one database.
+        a.stop()
+        first = c
+        status, body = c.request("GET", f"/titles/{ISBN}")
+        assert (status, json.loads(body)["copies_free"]) == (200, 0)
+        c.wait_for("trying provider 2")
+        b.wait_for("POST /catalog/v1/find")
+
+        # A hold does not move: it may have run, and it is not idempotent.
+        status, body = c.request("POST", f"/holds/{ISBN}")
+        assert (status, json.loads(body)) == (503, {"kind": "unavailable"})
+        c.wait_for("is not idempotent, so the call is not moved")
+
+        # The move the guide describes: C lists B first, and B serves a hold.
+        c.stop()
+        c = front([origin["B"], origin["A"]])
+        status, body = c.request("POST", f"/holds/{PRIDE}")
+        assert (status, json.loads(body)["copies_free"]) == (200, 1)
+        b.wait_for("POST /catalog/v1/hold")
+        second = c
+        # Then C lists B alone, and A, catalog dropped, is lending alone
+        # under the same module.
+        c.stop()
+        c = front([origin["B"]])
+        env = {**data, "EXAMPLE_CATALOG_URLS": origin["B"]}
+        lone = runs.host(BOTH[4][1], BOTH[4][2], env)
+        hosts.append(lone)
+        lone.serving()
+        for host in (lone, c):
+            status, body = host.request("GET", f"/titles/{PRIDE}")
+            assert (status, json.loads(body)["copies_free"]) == (200, 1)
+        lone.stop()
+        c.stop()
+        b.stop()
+        # A line is counted only once its host has stopped, which reads all it
+        # printed: a count taken earlier would miss a line not yet read.
+        assert _count(a, "POST /catalog/v1/find") == 0, a.printed()
+        assert _count(a, "POST /catalog/v1/hold") == 1, a.printed()
+        assert _count(first, "trying provider 2") == 1, first.printed()
+        assert _count(first, "is not idempotent, so the call is not moved") == 1
+        assert _count(second, "trying provider") == 0, second.printed()
+        assert _count(second, "not moved") == 0, second.printed()
+        # B served the hold of the move and none else: the 503 hold never
+        # reached it. Its three finds are the one that moved, the lone host's
+        # and the last C's.
+        assert _count(b, "POST /catalog/v1/hold") == 1, b.printed()
+        assert _count(b, "POST /catalog/v1/find") == 3, b.printed()
+    finally:
+        for host in hosts:
+            host.close()
+
+    assert app_hashes(project) == before
+    assert set(runs.cwds) == {project}
+    for arguments in runs.arguments:
+        assert secret not in " ".join(arguments)
     assert secret not in runs.printed(*hosts)
 
 
