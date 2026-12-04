@@ -39,4 +39,4 @@ __all__ = [
     "implements",
 ]
 
-__version__ = "0.1.0rc1.dev0"
+__version__ = "0.1.0"
