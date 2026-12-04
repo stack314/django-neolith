@@ -30,6 +30,8 @@ Most items restate requirements of the other documents, so they carry no ID of t
 
 [02](02-transports.md)'s TRN-73, the share of the connect phase, and TRN-74, the text of a `timeout` after a move, have no case: no case on one machine holds a connect phase open, or lets a deadline pass after a move without waiting for it. The implementation's own tests verify them.
 
+[00](00-overview.md)'s OVR-4, an app run attached and detached at the same time, and OVR-5, a change of mode that changes neither the app nor its callers, have no case: each needs one project run as several hosts, each in a process of its own. The implementation's own tests verify them.
+
 ## Cases
 
 Every case of the suite has a name and an entry in a case file under [`conformance/cases/`](conformance/cases/), so that another implementation can write its own runner from the files alone. A file is named `<part>.json`, or `<part>-<topic>.json` where a part has more than one file, after the part of the suite its cases belong to: `contract`, `wire`, `routing` or `lifecycle`. Each file holds a JSON array of cases, each an object with exactly these members: `name`, unique across every file; `part`, the file's part; `state`, what holds before the case runs; `procedure`, its steps in numbered prose; `expected`, its outcome; and `requirements`, the requirement IDs it verifies.

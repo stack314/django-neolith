@@ -2,7 +2,10 @@
 
 import faulthandler
 import gc
+import sqlite3
+import sqlite3.dbapi2
 from collections.abc import Iterator
+from typing import Any
 
 import pytest
 
@@ -29,6 +32,66 @@ def _no_scope_left_open() -> Iterator[None]:
     for scope in left:
         _context.close(scope)
     assert not left, f"{len(left)} scope(s) left open by this test"
+
+
+_LEAKED: list[str] = []
+
+
+class _Watched(sqlite3.Connection):
+    """A SQLite connection that notes it when it is collected still open.
+
+    Python 3.13 and later warn when the collector closes a connection, and
+    pytest reports the warning against whichever test the collector happens
+    to run in. This notes the leak against the test that made the connection.
+    """
+
+    def __del__(self) -> None:
+        try:
+            self.total_changes  # noqa: B018  # raises once the connection is closed
+        except sqlite3.ProgrammingError:
+            return
+        _LEAKED.append("a SQLite connection was collected still open")
+        self.close()
+
+
+_MADE: list[int] = []
+_connect = sqlite3.connect
+
+
+def _watched_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:  # noqa: ANN401
+    kwargs.setdefault("factory", _Watched)
+    _MADE.append(1)
+    made: sqlite3.Connection = _connect(*args, **kwargs)
+    return made
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _watch_sqlite_connections() -> Iterator[None]:
+    """Every connection a test or the code under test opens goes through
+    ``_Watched``; Django's SQLite backend opens its own through
+    ``sqlite3.dbapi2``. A connection made by calling ``sqlite3.Connection``
+    itself, through a ``connect`` imported before this runs, or with a
+    ``factory`` of the caller's own, is not watched."""
+    sqlite3.connect = _watched_connect  # type: ignore[assignment]
+    sqlite3.dbapi2.connect = _watched_connect  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        sqlite3.connect = _connect
+        sqlite3.dbapi2.connect = _connect
+
+
+@pytest.fixture(autouse=True)
+def _no_sqlite_connection_left_open() -> Iterator[None]:
+    """A connection a test opens is closed, or still reachable, when it
+    ends. The collector runs here, in a test that opened a connection, so a
+    leak fails that test every time, not a later one at random."""
+    before = len(_MADE)
+    yield
+    if len(_MADE) != before:
+        gc.collect()
+    left, _LEAKED[:] = list(_LEAKED), []
+    assert not left, f"{len(left)} SQLite connection(s) left open by this test"
 
 
 # The modules whose code a collection can reach: the request root's wrappers

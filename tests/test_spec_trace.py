@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import shutil
+import tomllib
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 
@@ -1514,6 +1515,93 @@ def test_the_suite_hash_frames_each_file(suite: Suite) -> None:
     assert spec_trace.suite(one)["tests"] == expected.hexdigest()
 
 
+def test_the_suite_hash_covers_examples_and_not_what_a_run_writes(
+    suite: Suite,
+) -> None:
+    # ADR 0037 Decision 3: examples/ is hashed with tests/, apart from
+    # __pycache__ and examples/.data, which running the example writes.
+    root = suite(**{"examples/lending/views.py": "v", "tests/test_a.py": "a"})
+    first = spec_trace.suite(root)["tests"]
+    expected = hashlib.sha256()
+    for name, data in [
+        ("examples/lending/views.py", b"v"),
+        ("tests/test_a.py", b"a"),
+    ]:
+        expected.update(name.encode() + b"\0" + str(len(data)).encode() + b"\0" + data)
+    assert first == expected.hexdigest()
+    for written in (
+        "examples/.data/catalog.sqlite3",
+        "examples/__pycache__/x.pyc",
+        "examples/lending/__pycache__/x.pyc",
+    ):
+        (root / written).parent.mkdir(parents=True, exist_ok=True)
+        (root / written).write_text("written by a run")
+        assert spec_trace.suite(root)["tests"] == first, written
+    # Only the top-level examples/.data is set aside; another .data is a file
+    # of the example.
+    (root / "examples/lending/.data").mkdir()
+    (root / "examples/lending/.data/x").write_text("x")
+    assert spec_trace.suite(root)["tests"] != first
+    (root / "examples/lending/.data/x").unlink()
+    (root / "examples/lending/.data").rmdir()
+    # A change to an example file changes the hash, and so does moving a file
+    # from one directory to the other, since paths are taken from the root.
+    (root / "examples/lending/views.py").write_text("w")
+    assert spec_trace.suite(root)["tests"] != first
+    (root / "examples/lending/views.py").write_text("v")
+    assert spec_trace.suite(root)["tests"] == first
+    (root / "examples/lending/views.py").rename(root / "tests/views.py")
+    assert spec_trace.suite(root)["tests"] != first
+
+
+@pytest.mark.parametrize("kind", ["directory", "file", "dangling", "loop"])
+def test_whatever_examples_data_is_it_is_set_aside(suite: Suite, kind: str) -> None:
+    root = suite(**{"examples/a.py": "a"})
+    first = spec_trace.suite(root)["tests"]
+    data = root / "examples/.data"
+    if kind == "directory":
+        data.mkdir()
+        (data / "x").write_text("x")
+    elif kind == "file":
+        data.write_text("x")
+    elif kind == "dangling":
+        data.symlink_to(root / "nowhere")
+    else:
+        data.symlink_to(data)
+    found: list[str] = []
+    assert spec_trace.suite(root, found)["tests"] == first
+    assert found == []
+
+
+def test_a_tree_without_examples_hashes_tests_alone(suite: Suite) -> None:
+    root = suite()
+    assert not (root / "examples").exists()
+    expected = hashlib.sha256()
+    for path in sorted((root / "tests").rglob("*")):
+        if path.is_file():
+            data = path.read_bytes()
+            name = path.relative_to(root).as_posix().encode()
+            expected.update(name + b"\0" + str(len(data)).encode() + b"\0" + data)
+    found: list[str] = []
+    assert spec_trace.suite(root, found)["tests"] == expected.hexdigest()
+    assert found == []
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any directory")
+def test_an_example_directory_that_cannot_be_read_is_a_problem(suite: Suite) -> None:
+    root = suite(**{"examples/lending/views.py": "v"})
+    (root / "examples/lending").chmod(0)
+    try:
+        found: list[str] = []
+        hashes = spec_trace.suite(root, found)
+    finally:
+        (root / "examples/lending").chmod(0o700)
+    assert hashes["tests"] is None
+    assert found == [
+        "examples/lending: cannot be read for the suite's hash: Permission denied"
+    ]
+
+
 # --conformance on the command line
 
 
@@ -1595,13 +1683,19 @@ def test_main_expands_the_conformance_path(
 # The repository's own run
 
 
-def test_a_run_of_the_tree_does_not_conform_and_says_why(tmp_path: Path) -> None:
+def test_a_run_of_the_tree_conforms(tmp_path: Path) -> None:
     # Every live requirement of the tree is cited by a passing test, apart
     # from those in [not-tested], and every listed case is run by a test that
-    # cites its IDs. The run still does not conform, for exactly the must-level
-    # [not-tested] entries of the version's documents that spec 06 does not
-    # list as binding others, each with its reason (OVR-5 among them).
+    # cites its IDs. Such a run conforms, with nothing nonconforming: from
+    # roadmap step 8 on, OVR-5 is cited by the example's test, and what stays
+    # in [not-tested] binds others or is a requirement of a document outside
+    # the version.
     tree = spec_trace.check(spec_trace.ROOT)
+    assert "OVR-5" not in tree.not_tested
+    enforced = tomllib.loads(
+        (spec_trace.ROOT / spec_trace.SETTINGS).read_text(encoding="utf-8")
+    )
+    assert enforced["enforce"] == ["00", "01", "02", "03", "05", "06"]
     tests = {
         f"t::{rid}": ([rid], "passed")
         for rid, requirement in tree.requirements.items()
@@ -1616,21 +1710,12 @@ def test_a_run_of_the_tree_does_not_conform_and_says_why(tmp_path: Path) -> None
     trace = spec_trace.check(spec_trace.ROOT, report=report, conformance=True)
     assert trace.problems == []
     assert trace.run is not None
-    version, documents = spec_trace.read_version(
-        spec_trace.ROOT / "spec" / "README.md", tree
-    )
-    assert documents is not None
-    expected = [
-        f"{rid} not-tested: {reason}"
-        for rid, reason in tree.not_tested.items()
-        if rid not in tree.binds_others
-        and tree.requirements[rid].document[:2] in documents
-    ]
-    assert "OVR-5" in tree.not_tested
-    assert sorted(trace.nonconforming) == sorted(expected)
-    assert trace.run["conforms"] is False
+    assert trace.nonconforming == []
+    assert trace.run["conforms"] is True
     for rid in tree.binds_others:
         assert trace.run["requirements"][rid]["status"] == "not-applicable"
+    assert trace.run["requirements"]["OVR-5"]["status"] == "passed"
+    version, _ = spec_trace.read_version(spec_trace.ROOT / "spec" / "README.md", tree)
     assert trace.run["spec"] == version
 
 
