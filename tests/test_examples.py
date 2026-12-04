@@ -24,6 +24,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
+from markdown_it import MarkdownIt
 
 from tests import serving
 
@@ -202,25 +203,30 @@ _NEOLITH = re.compile(r"\bneolith (check|migrate|run)\b")
 
 
 def _guide_lines(text: str | None = None) -> list[str]:
-    """The lines inside the guide's code blocks, in order; a fence of any
-    form but a bare three backticks at the start of a line fails."""
+    """The lines of the guide's code blocks, in order, as CommonMark reads
+    them; a command in an HTML block fails, since it cannot be read."""
     lines: list[str] = []
-    inside = False
-    for line in (text or GUIDE.read_text(encoding="utf-8")).splitlines():
-        if line.lstrip().startswith(("```", "~~~")):
-            # A fence this reader does not parse could hide a command.
-            assert re.fullmatch(r"```[a-z]*", line), f"unread fence: {line!r}"
-            inside = not inside
-        elif inside:
-            lines.append(line.strip())
+    for token in MarkdownIt("commonmark").parse(
+        text or GUIDE.read_text(encoding="utf-8")
+    ):
+        if token.type in ("fence", "code_block"):
+            lines += [line.strip() for line in token.content.splitlines()]
+        elif token.type == "html_block":
+            assert not _NEOLITH.search(token.content), (
+                f"command in HTML: {token.content!r}"
+            )
     return lines
+
+
+def _guide_commands_in(text: str) -> list[str]:
+    return [line for line in _guide_lines(text) if _NEOLITH.search(line)]
 
 
 def _guide_commands() -> list[str]:
     """Every line of a code block that runs a neolith command. A line that
     runs one behind a prefix (a variable, ``python -m``, a prompt) is not
     a command the comparison below could read, so it fails there."""
-    return [line for line in _guide_lines() if _NEOLITH.search(line)]
+    return _guide_commands_in(GUIDE.read_text(encoding="utf-8"))
 
 
 def _without_bind(words: list[str]) -> list[str]:
@@ -273,17 +279,30 @@ def test_the_guide_runs_what_ci_runs() -> None:
     assert named == modules
 
 
-@pytest.mark.parametrize(
-    "fence",
-    ["  ```", "~~~", "    ```", "````"],
-    ids=["indented", "tilde", "in a list item", "four backticks"],
-)
-def test_a_fence_the_reader_does_not_parse_fails(fence: str) -> None:
-    command = "neolith run lending catalog --settings hosts.one_host"
-    closing = fence.strip()
-    with pytest.raises(AssertionError, match="unread fence"):
-        _guide_lines(f"text\n{fence}\n{command}\n{closing}\n")
-    assert _guide_lines(f"```\n{command}\n```\n") == [command]
+_COMMAND = "neolith run lending catalog --settings hosts.one_host"
+_BLOCKS = {
+    "fenced": f"```\n{_COMMAND}\n```\n",
+    "indented fence": f"  ```\n  {_COMMAND}\n  ```\n",
+    "tilde": f"~~~\n{_COMMAND}\n~~~\n",
+    "four backticks": f"````\n{_COMMAND}\n````\n",
+    "info string": f"```\n{_COMMAND}\n```bash\nmore\n",
+    "unclosed": f"```\n{_COMMAND}\n",
+    "indented": f"text\n\n    {_COMMAND}\n",
+    "in a list item": f"- item\n\n    ```\n    {_COMMAND}\n    ```\n",
+    "list item indented": f"- item\n\n      {_COMMAND}\n",
+    "in a quote": f"> ```\n> {_COMMAND}\n> ```\n",
+}
+
+
+@pytest.mark.parametrize("form", list(_BLOCKS))
+def test_a_command_in_any_code_block_is_read(form: str) -> None:
+    assert _COMMAND in _guide_lines(_BLOCKS[form])
+    assert _guide_commands_in(_BLOCKS[form]) == [_COMMAND]
+
+
+def test_a_command_in_an_html_block_fails() -> None:
+    with pytest.raises(AssertionError, match="command in HTML"):
+        _guide_lines(f"<pre>\n{_COMMAND}\n</pre>\n")
 
 
 def test_a_command_the_guide_changes_is_noticed() -> None:
