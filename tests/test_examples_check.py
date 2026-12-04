@@ -88,6 +88,19 @@ def test_the_data_stays_under_the_directory_the_environment_names(
     assert not (project / ".data").exists()
 
 
+@pytest.mark.parametrize("module", ["hosts.one_host", "hosts.catalog_alone"])
+def test_an_empty_data_variable_is_the_default_directory(
+    project: Path, env: dict[str, str], module: str
+) -> None:
+    env["EXAMPLE_DATA"] = ""
+    done = serving.once(
+        "migrate", HOSTS[module][:1], settings=module, cwd=project, env=env
+    )
+    assert done.returncode == 0, _printed(done)
+    assert (project / ".data" / "catalog.sqlite3").is_file()
+    assert not (project / "catalog.sqlite3").exists()
+
+
 def test_a_lending_view_that_imports_catalog_s_models_fails_the_check(
     project: Path, env: dict[str, str]
 ) -> None:
@@ -164,7 +177,9 @@ def test_the_example_names_no_version_or_status_word() -> None:
         parts = path.relative_to(EXAMPLES).parts
         if not path.is_file() or "__pycache__" in parts or ".data" in parts:
             continue
-        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        for number, line in enumerate(
+            path.read_bytes().decode("utf-8", "replace").splitlines(), 1
+        ):
             if (
                 _VERSION_WORDS.search(line)
                 or _A_VERSION.search(line)

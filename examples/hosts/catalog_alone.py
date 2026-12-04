@@ -32,7 +32,7 @@ if not LENDING_SECRET:
         "python -c 'import secrets; print(secrets.token_urlsafe(32))'"
     )
 
-DATA = Path(os.environ.get("EXAMPLE_DATA", ".data")).resolve()
+DATA = Path(os.environ.get("EXAMPLE_DATA") or ".data").resolve()
 DATA.mkdir(parents=True, exist_ok=True)
 
 NEOLITH = {

@@ -2,7 +2,7 @@
 
 Two small apps, run three ways with the same app code. `catalog` keeps the titles of a library and provides the contract `catalog.v1`: `find` shows a title and how many copies are free, and `hold` takes one copy. `lending` has no database; it answers `GET /titles/<isbn>` and `POST /holds/<isbn>` by calling `catalog.v1`, and it imports `catalog.contracts` and nothing else of catalog.
 
-What changes between the ways to run them is the deployer's settings module and its environment, which are the files in `hosts/`. The apps are not edited, and neither is the code that calls them. `neolith check` holds each app to that boundary before it is deployed.
+What changes between the ways to run them is the deployer's settings module and its environment, which are the files in `hosts/`. The apps are not edited, and neither is the code that calls them. `neolith check` holds each app to that boundary before it is deployed: it reads the apps of the host it is given, so a reach into catalog's code is found where catalog is hosted too, which is `hosts.one_host`, and not under a host of lending alone.
 
 Every command runs from this directory, because `neolith` finds the apps and the settings module from the working directory. The data of the hosts is kept in `.data` here unless `EXAMPLE_DATA` names another directory. The ISBNs below are the three titles the second migration of catalog adds.
 

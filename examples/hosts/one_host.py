@@ -18,11 +18,11 @@ MIDDLEWARE = [
 ]
 ROOT_URLCONF = "lending.urls"
 USE_TZ = True
-# This host takes no call over HTTP, so it lists no caller backend and needs no
-# secret.
+# Nothing calls this host over HTTP, so it lists no caller backend and needs no
+# secret; W004 would say that a host that provides a contract takes no call.
 SILENCED_SYSTEM_CHECKS = ["neolith.W004"]
 
-DATA = Path(os.environ.get("EXAMPLE_DATA", ".data")).resolve()
+DATA = Path(os.environ.get("EXAMPLE_DATA") or ".data").resolve()
 DATA.mkdir(parents=True, exist_ok=True)
 
 NEOLITH = {
