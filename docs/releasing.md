@@ -25,13 +25,15 @@ BRANCH="release/${VERSION}"            # the branch it is built on
 PREVIOUS=0.1.0a1                       # the last published version
 NEXT_VERSION=0.1.0a3                   # the version the next release is expected to have
 NEXT_BRANCH="release/${NEXT_VERSION}"  # the branch made for it after this release
-NEXT_DEV="${NEXT_VERSION}.dev0"        # the development version that branch starts with
+NEXT_DEV="${NEXT_VERSION}.dev0"        # the development version that branch starts with; see the note below
 REPO=stack314/django-neolith
 PY_FLOOR=python3.12                    # pairs with Django 5.2 (ADR 0012)
 PY_NEWEST=python3.15                   # pairs with Django 6.1 (ADR 0012)
 WORK=$(mktemp -d)                      # builds, virtual environments and notes
 git fetch origin --tags
 ```
+
+`NEXT_DEV` must sort after `VERSION`. The default does when `NEXT_VERSION` is a later pre-release (`0.1.0a3.dev0` after `0.1.0a2`) or a higher release (`0.2.0.dev0` after `0.1.0`). When `VERSION` is a pre-release of `NEXT_VERSION` itself, PEP 440 puts `${NEXT_VERSION}.dev0` before it, so use the next release candidate's `.dev0` instead: `0.1.0rc1.dev0` after an alpha or beta of `0.1.0`, and `0.1.0rc<N+1>.dev0` after `0.1.0rc<N>`. Section 8's last check in "Start the next development version" tests the order.
 
 If `PY_FLOOR` or `PY_NEWEST` is not installed, use the closest Python you have, and say which one you used in the release pull request. CI and the release workflow still run the exact pairs.
 
@@ -572,8 +574,9 @@ Run these in your own clone, not in the worktrees under `$WORK`.
   grep -qxF "$LINK" CHANGELOG.md && echo "link to ${NEXT_BRANCH}" || echo "WRONG UNRELEASED LINK"
   awk '/^## \[Unreleased\]/ {found = 1; next} found && /^## \[/ {exit} found && NF {print "UNRELEASED NOT EMPTY: " $0; bad = 1; exit}
     END {if (!found) print "NO UNRELEASED SECTION"; else if (!bad) print "Unreleased is empty"}' CHANGELOG.md
+  python -c "import sys; from packaging.version import Version as V; sys.exit(V(sys.argv[1]) <= V(sys.argv[2]))" "$NEXT_DEV" "$VERSION" && echo "${NEXT_DEV} sorts after ${VERSION}" || echo "NOT AFTER ${VERSION}"
   ```
-  Expected: `version <NEXT_DEV>`, `link to release/<NEXT_VERSION>`, then `Unreleased is empty`. If there is no `## [Unreleased]` section, add an empty one at the top of the changelog. Open the pull request into `$NEXT_BRANCH`, in the next release's milestone. *Recommendation:* the title `chore: start <NEXT_DEV> after releasing <VERSION>`. Until this merges, the documentation build treats the new branch as a release (`docs/site/conf.py`).
+  Expected: `version <NEXT_DEV>`, `link to release/<NEXT_VERSION>`, `Unreleased is empty`, then `<NEXT_DEV> sorts after <VERSION>`. On `NOT AFTER`, set `NEXT_DEV` as the note under Variables says and redo the step. If there is no `## [Unreleased]` section, add an empty one at the top of the changelog. Open the pull request into `$NEXT_BRANCH`, in the next release's milestone. *Recommendation:* the title `chore: start <NEXT_DEV> after releasing <VERSION>`. Until this merges, the documentation build treats the new branch as a release (`docs/site/conf.py`).
 - [ ] Close the issues the release carries. A `Closes #N` line does not close an issue when its pull request merges into a release branch ([G1](../CONTRIBUTING.md#commits-and-pull-requests)), so list them from the release's commits and close any still open.
   ```
   for n in $(git log --format=%B "v${PREVIOUS}..v${VERSION}" \
