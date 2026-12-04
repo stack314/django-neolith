@@ -253,29 +253,24 @@ def test_both_at_once_moves_only_an_idempotent_call(tmp_path: Path) -> None:
         status, body = a.request("GET", f"/titles/{ISBN}")
         assert (status, json.loads(body)["copies_free"]) == (200, 1)
         a.wait_for(f"GET /titles/{ISBN}")
-        assert _count(a, "POST /catalog/v1/") == 0, a.printed()
 
         # A hold through C is served by A, which logs the POST.
         status, body = c.request("POST", f"/holds/{ISBN}")
         assert (status, json.loads(body)["copies_free"]) == (200, 0)
         a.wait_for("POST /catalog/v1/hold")
-        assert _count(b, "POST /catalog/v1/") == 0, b.printed()
 
         # With A stopped, find moves to B, and B shows A's hold: one database.
         a.stop()
+        first = c
         status, body = c.request("GET", f"/titles/{ISBN}")
         assert (status, json.loads(body)["copies_free"]) == (200, 0)
         c.wait_for("trying provider 2")
         b.wait_for("POST /catalog/v1/find")
-        assert _count(c, "trying provider 2") == 1, c.printed()
 
         # A hold does not move: it may have run, and it is not idempotent.
         status, body = c.request("POST", f"/holds/{ISBN}")
         assert (status, json.loads(body)) == (503, {"kind": "unavailable"})
         c.wait_for("is not idempotent, so the call is not moved")
-        assert _count(c, "is not idempotent, so the call is not moved") == 1
-        assert _count(b, "POST /catalog/v1/hold") == 0, b.printed()
-        assert _count(c, "trying provider 2") == 1
 
         # The move the guide describes: C lists B first, and B serves a hold.
         c.stop()
@@ -283,7 +278,7 @@ def test_both_at_once_moves_only_an_idempotent_call(tmp_path: Path) -> None:
         status, body = c.request("POST", f"/holds/{PRIDE}")
         assert (status, json.loads(body)["copies_free"]) == (200, 1)
         b.wait_for("POST /catalog/v1/hold")
-        assert _count(c, "trying provider") == 0, c.printed()
+        second = c
         # Then A, catalog dropped, is lending alone under the front's module.
         c.stop()
         runs.once(*BOTH[3], {**data, "EXAMPLE_CATALOG_URLS": origin["B"]})
@@ -295,6 +290,18 @@ def test_both_at_once_moves_only_an_idempotent_call(tmp_path: Path) -> None:
         assert (status, json.loads(body)["copies_free"]) == (200, 1)
         lone.stop()
         b.stop()
+        # A line is counted only once its host has stopped, which reads all it
+        # printed: a count taken earlier would miss a line not yet read.
+        assert _count(a, "POST /catalog/v1/find") == 0, a.printed()
+        assert _count(a, "POST /catalog/v1/hold") == 1, a.printed()
+        assert _count(first, "trying provider 2") == 1, first.printed()
+        assert _count(first, "is not idempotent, so the call is not moved") == 1
+        assert _count(second, "trying provider") == 0, second.printed()
+        assert _count(second, "not moved") == 0, second.printed()
+        # B served the find that moved, the hold of the move and nothing else
+        # that moves a copy: the 503 hold never reached it.
+        assert _count(b, "POST /catalog/v1/hold") == 1, b.printed()
+        assert _count(b, "POST /catalog/v1/find") == 2, b.printed()
     finally:
         for host in hosts:
             host.close()

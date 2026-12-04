@@ -58,14 +58,14 @@ A host never calls an app both in-process and remotely, so running an app attach
 - B, `hosts/catalog_alone.py`, is catalog alone, the host of the detached part, on the same database as A.
 - C, `hosts/front.py`, is lending alone. It lists A and B in `EXAMPLE_CATALOG_URLS`, in the order it prefers, under the routing policy `local-first`. Its log, on standard error, shows each routing decision as a line starting `neolith: routing:`.
 
-Both share the key and the data directory, which is `.data` here. Remove it first, so that the copies are as at the start, and migrate once, from A, before either starts:
+The hosts share the key, which stays in `EXAMPLE_LENDING_SECRET` as in the detached part, and the data directory, which is `.data` here. Remove it first, so that the copies are as at the start, and migrate once, from A, before either starts:
 
 ```
 neolith check catalog lending --settings hosts.primary
 neolith migrate catalog lending --settings hosts.primary
 ```
 
-In three terminals, with `EXAMPLE_LENDING_SECRET` set as before. A and B run on ports 8000 and 8001; B is started as in the detached part, with `--bind 127.0.0.1:8001`, and A is:
+In three terminals, with the secret set in each. A and B run on ports 8000 and 8001; B is started as in the detached part, with `--bind 127.0.0.1:8001`, and A is:
 
 ```
 neolith run catalog lending --settings hosts.primary --bind 127.0.0.1:8000
