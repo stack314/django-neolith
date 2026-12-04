@@ -1554,6 +1554,25 @@ def test_the_suite_hash_covers_examples_and_not_what_a_run_writes(
     assert spec_trace.suite(root)["tests"] != first
 
 
+@pytest.mark.parametrize("kind", ["directory", "file", "dangling", "loop"])
+def test_whatever_examples_data_is_it_is_set_aside(suite: Suite, kind: str) -> None:
+    root = suite(**{"examples/a.py": "a"})
+    first = spec_trace.suite(root)["tests"]
+    data = root / "examples/.data"
+    if kind == "directory":
+        data.mkdir()
+        (data / "x").write_text("x")
+    elif kind == "file":
+        data.write_text("x")
+    elif kind == "dangling":
+        data.symlink_to(root / "nowhere")
+    else:
+        data.symlink_to(data)
+    found: list[str] = []
+    assert spec_trace.suite(root, found)["tests"] == first
+    assert found == []
+
+
 def test_a_tree_without_examples_hashes_tests_alone(suite: Suite) -> None:
     root = suite()
     assert not (root / "examples").exists()

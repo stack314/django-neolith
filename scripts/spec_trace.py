@@ -1295,12 +1295,14 @@ def _files(root: Path, folder: Path, problems: list[str]) -> list[Path] | None:
             return problem(directory, str(error.strerror or error))
         for entry in entries:
             path = Path(entry.path)
+            if path == root / DATA_ASIDE:
+                continue  # whatever it is: a run writes it, and it is not hashed
             try:
                 is_directory, is_file = entry.is_dir(), entry.is_file()
             except OSError as error:
                 return problem(path, str(error.strerror or error))
             if is_directory:
-                if entry.name == "__pycache__" or path == root / DATA_ASIDE:
+                if entry.name == "__pycache__":
                     continue
                 real = os.path.realpath(path)
                 if real in ancestors:

@@ -31,7 +31,6 @@ EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 GUIDE = EXAMPLES / "README.md"
 ISBN = "9780486284736"  # the first title catalog's second migration adds
 KEY_VARIABLE = "EXAMPLE_LENDING_SECRET"
-PROVIDER_LINE = "POST /catalog/v1/find"
 
 Command = tuple[str, tuple[str, ...], str]
 
@@ -105,10 +104,11 @@ class Runs:
 
 
 def requests(host: serving.Host) -> list[tuple[int, object]]:
-    """The two requests the guide makes, in order: show a title, take a copy."""
-    shown = host.request("GET", f"/titles/{ISBN}")
-    taken = host.request("POST", f"/holds/{ISBN}")
-    return [(status, json.loads(body)) for status, body in (shown, taken)]
+    """The requests the guide makes, in order: show a title, take its one
+    copy, take another."""
+    asked = [("GET", "titles"), ("POST", "holds"), ("POST", "holds")]
+    replies = [host.request(method, f"/{path}/{ISBN}") for method, path in asked]
+    return [(status, json.loads(body)) for status, body in replies]
 
 
 def _shape(arguments: list[str], apps: tuple[str, ...], settings: str) -> list[str]:
@@ -161,18 +161,23 @@ def test_one_app_code_attached_and_detached(tmp_path: Path) -> None:
         hosts.append(lending)
         lending.serving()
         detached_replies = requests(lending)
-        lending.stop()
+        # The guide's last claim: with catalog stopped, hold is unavailable.
         catalog.stop()
+        stopped = lending.request("POST", f"/holds/{ISBN}")
+        lending.stop()
     finally:
         for host in hosts:
             host.close()
 
     # One outcome, whatever the mode.
     assert attached_replies == detached_replies
-    assert [status for status, _ in attached_replies] == [200, 200]
-    # The call went over HTTP when detached, and only then.
-    over_http = [line for _, line in catalog.lines if PROVIDER_LINE in line]
-    assert len(over_http) == 1, catalog.printed()
+    assert [status for status, _ in attached_replies] == [200, 200, 409]
+    assert attached_replies[2][1] == {"kind": "conflict"}
+    assert (stopped[0], json.loads(stopped[1])) == (503, {"kind": "unavailable"})
+    # Each call went over HTTP when detached, and only then.
+    for line in ("POST /catalog/v1/find", "POST /catalog/v1/hold"):
+        found = [text for _, text in catalog.lines if line in text]
+        assert len(found) == (1 if "find" in line else 2), catalog.printed()
     assert not any("/catalog/v1/" in line for _, line in attached.lines)
     # The app code is what it was.
     assert app_hashes(project) == before
@@ -185,21 +190,34 @@ def test_one_app_code_attached_and_detached(tmp_path: Path) -> None:
         runs.commands, runs.arguments, strict=True
     ):
         shapes.setdefault(name, []).append(_shape(arguments, apps, settings))
-    for name, found in shapes.items():
-        assert all(shape == found[0] for shape in found), (name, found)
+    for name, same in shapes.items():
+        assert all(shape == same[0] for shape in same), (name, same)
     for arguments in runs.arguments:
         assert secret not in " ".join(arguments)
     # The key is in no output.
     assert secret not in runs.printed(*hosts)
 
 
+_NEOLITH = re.compile(r"\bneolith (check|migrate|run)\b")
+
+
+def _guide_lines() -> list[str]:
+    """The lines inside the guide's code blocks, in order."""
+    lines: list[str] = []
+    inside = False
+    for line in GUIDE.read_text(encoding="utf-8").splitlines():
+        if line.startswith("```"):
+            inside = not inside
+        elif inside:
+            lines.append(line.strip())
+    return lines
+
+
 def _guide_commands() -> list[str]:
-    text = GUIDE.read_text(encoding="utf-8")
-    return [
-        line.strip()
-        for line in text.splitlines()
-        if line.strip().startswith("neolith ")
-    ]
+    """Every line of a code block that runs a neolith command. A line that
+    runs one behind a prefix (a variable, ``python -m``, a prompt) is not
+    a command the comparison below could read, so it fails there."""
+    return [line for line in _guide_lines() if _NEOLITH.search(line)]
 
 
 def _without_bind(words: list[str]) -> list[str]:
@@ -225,8 +243,22 @@ def _as_command(line: str) -> Command:
 def test_the_guide_runs_what_ci_runs() -> None:
     lines = _guide_commands()
     assert lines, "the guide shows no neolith command"
-    for line in lines:
-        assert _as_command(line) in COMMANDS, f"the guide's {line!r} is never run"
+    commands = [_as_command(line) for line in lines]
+    for line, command in zip(lines, commands, strict=True):
+        assert command in COMMANDS, f"the guide's {line!r} is never run"
+    # And the other way: every command the tests run is one the guide shows.
+    assert set(commands) == set(COMMANDS)
+    # A host that holds catalog is migrated before it is run.
+    for index, (name, apps, settings) in enumerate(commands):
+        if name == "run" and "catalog" in apps:
+            assert ("migrate", apps, settings) in commands[:index], lines[index]
+    # The address lending is given is where the guide runs catalog.
+    text = GUIDE.read_text(encoding="utf-8")
+    (given,) = re.findall(r"EXAMPLE_CATALOG_URL=http://127\.0\.0\.1:(\d+)", text)
+    (run,) = [
+        line for line in lines if "hosts.catalog_alone" in line and " run " in line
+    ]
+    assert re.findall(r"--bind 127\.0\.0\.1:(\d+)", run) == [given]
     # Every host module the guide names is a file of hosts/, and every file of
     # hosts/ is named in the guide.
     modules = {
@@ -242,6 +274,10 @@ def test_a_command_the_guide_changes_is_noticed() -> None:
     # The comparison above reads what is written: a changed apps list or
     # settings module is not among the commands that are run.
     line = "neolith run catalog lending --settings hosts.nowhere --bind 127.0.0.1:8000"
+    for prefixed in ("X=1 " + line, "python -m " + line, "$ " + line):
+        assert _NEOLITH.search(prefixed)
+        with pytest.raises(AssertionError):
+            _as_command(prefixed)
     assert _as_command(line) not in COMMANDS
     assert _as_command(line.replace("hosts.nowhere", "hosts.one_host")) in COMMANDS
 
