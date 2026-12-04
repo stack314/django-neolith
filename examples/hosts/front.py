@@ -46,8 +46,9 @@ if not CATALOG_URLS:
 
 
 class OnlyRouting(logging.Filter):
-    """Pass the routing lines, which go to the ``neolith`` logger itself; the
-    host's own lines go to ``neolith.host``, which the command line prints.
+    """Pass the lines of the ``neolith`` logger itself, the routing and
+    transport lines. The host's own lines go to ``neolith.host``, which the
+    command line prints with the handler it attached there.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
@@ -56,7 +57,10 @@ class OnlyRouting(logging.Filter):
 
 
 # The routing lines are logged at INFO to the "neolith" logger, which the
-# command line does not print; this prints them on standard error.
+# command line does not print; this prints them on standard error. The handler
+# hangs on the root logger: naming "neolith" here would make Django's
+# dictConfig remove the handler the command line attached to "neolith.host",
+# and the host's own warnings, W002 among them, would stop printing.
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,
@@ -69,7 +73,7 @@ LOGGING = {
             "filters": ["routing"],
         }
     },
-    "loggers": {"neolith": {"handlers": ["routing"], "level": "INFO"}},
+    "root": {"handlers": ["routing"], "level": "INFO"},
 }
 
 NEOLITH: dict[str, object] = {
