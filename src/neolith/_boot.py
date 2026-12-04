@@ -51,6 +51,7 @@ State the module owns (CONTRIBUTING K6): the kept outcome, behind one lock.
 import contextlib
 import logging
 import os
+import sqlite3
 import threading
 from collections.abc import Mapping, Sequence
 from importlib import import_module
@@ -758,6 +759,7 @@ def _state(
         )
         return False
     wrapper = load_backend(entry["ENGINE"]).DatabaseWrapper(entry, alias)
+    opened = _opened_by(wrapper)
     try:
         with wrapper.cursor() as cursor:
             cursor.execute("PRAGMA database_list")
@@ -773,7 +775,7 @@ def _state(
         messages.append(_cannot_read(alias, error))
         return False
     finally:
-        _close(wrapper)
+        _close(wrapper, opened)
     if not entries:
         messages.append(
             checks.Error(f"database {alias}: {_NO_DATABASE}", id="neolith.E018")
@@ -782,11 +784,39 @@ def _state(
     return True
 
 
-def _close(wrapper: Any) -> None:  # noqa: ANN401
-    """Close a connection of Boot's own. Django's SQLite backend leaves an
-    in-memory database open on ``close()``, so the connection it holds is
-    closed as well.
+def _opened_by(wrapper: Any) -> list[sqlite3.Connection]:  # noqa: ANN401
+    """Note every SQLite connection ``wrapper`` opens. Django's SQLite
+    backend opens one, then runs its PRAGMAs on it, and drops it unclosed
+    when one fails (a file that is not a database), before the wrapper holds
+    it; the list is how Boot reaches it.
     """
+    opened: list[sqlite3.Connection] = []
+
+    def factory(*args: Any, **kwargs: Any) -> sqlite3.Connection:  # noqa: ANN401
+        kwargs.pop("factory", None)  # connect() hands its own factory on
+        raw: sqlite3.Connection = sqlite3.connect(*args, **kwargs)
+        opened.append(raw)
+        return raw
+
+    params = wrapper.get_connection_params
+
+    def get_connection_params() -> dict[str, Any]:
+        found: dict[str, Any] = params()
+        found["factory"] = factory
+        return found
+
+    wrapper.get_connection_params = get_connection_params
+    return opened
+
+
+def _close(wrapper: Any, opened: Sequence[sqlite3.Connection] = ()) -> None:  # noqa: ANN401
+    """Close a connection of Boot's own, and every raw one in ``opened``.
+    Django's SQLite backend leaves an in-memory database open on
+    ``close()``, so the connection it holds is closed as well.
+    """
+    for raw in opened:
+        with contextlib.suppress(Exception):
+            raw.close()
     with contextlib.suppress(Exception):
         wrapper.close()
     raw = wrapper.connection
