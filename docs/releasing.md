@@ -33,7 +33,7 @@ WORK=$(mktemp -d)                      # builds, virtual environments and notes
 git fetch origin --tags
 ```
 
-`NEXT_DEV` must sort after `VERSION`. The default does when the next release has a higher base version (`0.1.0a3.dev0` after `0.1.0a2`). When the release just published is a pre-release of `NEXT_VERSION` itself (`0.1.0a4`, with `NEXT_VERSION=0.1.0`), PEP 440 puts `0.1.0.dev0` before every `0.1.0` pre-release, so set `NEXT_DEV="${NEXT_VERSION}rc1.dev0"` instead. Section 8's last check in "Start the next development version" tests the order.
+`NEXT_DEV` must sort after `VERSION`. The default does when `NEXT_VERSION` is a later pre-release (`0.1.0a3.dev0` after `0.1.0a2`) or a higher release (`0.2.0.dev0` after `0.1.0`). When `VERSION` is a pre-release of `NEXT_VERSION` itself, PEP 440 puts `${NEXT_VERSION}.dev0` before it, so use the next release candidate's `.dev0` instead: `0.1.0rc1.dev0` after an alpha or beta of `0.1.0`, and `0.1.0rc<N+1>.dev0` after `0.1.0rc<N>`. Section 8's last check in "Start the next development version" tests the order.
 
 If `PY_FLOOR` or `PY_NEWEST` is not installed, use the closest Python you have, and say which one you used in the release pull request. CI and the release workflow still run the exact pairs.
 
