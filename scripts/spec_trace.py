@@ -99,7 +99,8 @@ With ``--report`` and ``--conformance PATH``, it writes the conformance run
   ``reference`` is the hash of ``spec/conformance/reference.v1.openapi.json``,
   or ``null`` while it does not exist. ``cases`` is over every file under
   ``spec/conformance/cases/``, and ``tests`` over every file under ``tests/``
-  apart from ``__pycache__`` directories, following links (a directory
+  and ``examples/`` apart from ``__pycache__`` directories and ``examples/.data``
+  (ADR 0037 Decision 3), following links (a directory
   reached by two names is read under both; a link to a directory that holds
   it, a link that leads nowhere or loops, and anything that is neither a
   file nor a directory are problems): for each file, in the byte order of its path
@@ -176,6 +177,9 @@ _REPORT_MEMBERS = {"format", "environment", "tests"}
 _ENVIRONMENT_MEMBERS = {"python", "architecture", "packages"}
 _PACKAGES = {"django-neolith", "Django"}
 _ENTRY_MEMBERS = {"ids", "outcome", "case", "transport_outcomes"}
+# Written by running the example, and not part of it (ADR 0037 Decision 3).
+DATA_ASIDE = "examples/.data"
+
 # The conformance suite's files under spec/ (ADR 0032).
 CASES = "conformance/cases"
 REFERENCE = "conformance/reference.v1.openapi.json"
@@ -1232,15 +1236,20 @@ def _check_markers(trace: Trace) -> None:
 # The conformance run
 
 
-def _digest(root: Path, folder: Path, problems: list[str]) -> str | None:
-    """SHA-256 over each file under ``folder``: its path from ``root``, its
-    size and its bytes.
+def _digest(
+    root: Path, folder: Path, problems: list[str], *folders: Path
+) -> str | None:
+    """SHA-256 over each file under ``folder`` and the other ``folders``: its
+    path from ``root``, its size and its bytes, all paths sorted together.
 
     None, with a problem, if a file or a directory cannot be read.
     """
-    files = _files(root, folder, problems)
-    if files is None:
-        return None
+    files: list[Path] = []
+    for one in (folder, *folders):
+        found = _files(root, one, problems)
+        if found is None:
+            return None
+        files += found
     digest = hashlib.sha256()
     named = sorted(
         (os.fsencode(path.relative_to(root).as_posix()), path) for path in files
@@ -1259,7 +1268,8 @@ _HASH = "cannot be read for the suite's hash"
 
 
 def _files(root: Path, folder: Path, problems: list[str]) -> list[Path] | None:
-    """Every file under ``folder``, apart from ``__pycache__`` directories;
+    """Every file under ``folder``, apart from ``__pycache__`` directories and
+    the example's ``.data`` directory;
     None, with a problem, if anything in it cannot be read as a file or a
     directory.
 
@@ -1290,7 +1300,7 @@ def _files(root: Path, folder: Path, problems: list[str]) -> list[Path] | None:
             except OSError as error:
                 return problem(path, str(error.strerror or error))
             if is_directory:
-                if entry.name == "__pycache__":
+                if entry.name == "__pycache__" or path == root / DATA_ASIDE:
                     continue
                 real = os.path.realpath(path)
                 if real in ancestors:
@@ -1323,7 +1333,7 @@ def suite(root: Path, problems: list[str] | None = None) -> dict[str, str | None
     reference = None if data is None else hashlib.sha256(data).hexdigest()
     tests: str | None = None
     if os.path.lexists(root / "tests"):
-        tests = _digest(root, root / "tests", problems)
+        tests = _digest(root, root / "tests", problems, root / "examples")
     else:
         problems.append(f"tests: {_HASH}: missing; the report came from a suite there")
     return {

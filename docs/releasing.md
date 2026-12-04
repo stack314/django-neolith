@@ -391,7 +391,7 @@ If a job fails before *Publish to PyPI* runs, nothing was published. See [sectio
     python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); print(sys.argv[1].rsplit("/", 1)[1], "spec", r["spec"], r["implementation"]["version"], "conforms:", r["conforms"])' "$f"
   done
   ```
-  Expected: four lines, one per leg (`3.12-django5.2` and `3.15-django6.1`, each on `x86-64` and `arm64`), each with `spec 0.1`, the version `<VERSION>` and whether the run conforms. If `CI_RUN` is empty, CI has not passed on the merge commit: wait for it, or rerun it, before going on. Until roadmap step 8 the runs say `conforms: False`, since OVR-5 is not tested yet; that is expected for an alpha, and the notes say it.
+  Expected: four lines, one per leg (`3.12-django5.2` and `3.15-django6.1`, each on `x86-64` and `arm64`), each with `spec 0.1`, the version `<VERSION>` and whether the run conforms. If `CI_RUN` is empty, CI has not passed on the merge commit: wait for it, or rerun it, before going on. From roadmap step 8 on, every run says `conforms: True`; a run that does not is a defect to fix before the release.
 - [ ] Create the GitHub Release, with the changelog section as its notes. This step is required: the release workflow does not create one, the changelog links to it, and the website's status reads GitHub Releases. Relative links in the section are made absolute at the tag.
   ```
   cd "$WORK/tag"

@@ -3,14 +3,13 @@
 
 # Documents whose must-level requirements need a citing test. The pull request
 # of the roadmap step that implements a document adds its number here.
-enforce = ["01", "02", "03", "05", "06"]
+enforce = ["00", "01", "02", "03", "05", "06"]
 
 # Must-level requirements that no test in this implementation verifies, each
 # with the reason: what verifies it instead, or the roadmap step that will test
 # it. An entry is removed when a test starts citing the requirement.
 [not-tested]
 OVR-2 = "Binds app code. The check before deployment reports it (APP-66)."
-OVR-5 = "Shown by the example apps running attached and detached, roadmap step 8."
 OVR-7 = "Binds app code, which keeps the call context out of request types."
 CON-1 = "Binds contract authors. Breaking-change detection is deferred past 0.1."
 APP-4 = "Binds deployment. A host sees only the apps it holds, so no host can check names across hosts."
