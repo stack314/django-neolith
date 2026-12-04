@@ -1,6 +1,7 @@
 # 0038. Two sentences of Accepted records say less than their own decisions need: `migrateapps --check` reads, and a W103 in an undeclared app's code names no hosted app
 
-- **Status:** Proposed
+- **Status:** Accepted
+- **Accepted:** 2026-12-04
 - **Date:** 2026-12-04
 - **Narrows:** [0022](0022-the-app-host-builds-settings-and-checks-before-it-serves.md) (one sentence of Decision 11, Decision 1 here) and [0030](0030-the-boundary-check-uses-the-standard-library-only.md) (one sentence of *The findings*, under Decision 1, Decision 2 here). When this record is accepted, 0022 gains `Narrowed by 0038 (Decision 1)` and 0030 gains `Narrowed by 0038 (Decision 2)` under their status (D2); nothing else in either changes.
 - **Leaves unchanged:** every requirement ID, and the output of every command; both fixes bring a sentence into line with a rule the same record already holds.
