@@ -10,6 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - An example project in `examples/`, carried by the sdist and not the wheel (roadmap step 8, [ADR 0037](docs/adr/0037-the-example-apps-show-a-change-of-mode.md)): the apps `catalog` and `lending` of a lending library, which run attached in one host and detached in two, with the same app code and only the deployer's settings module and environment changed, and a guide. `neolith check` passes under each host module, and fails under the one that hosts both apps when a lending view reaches into catalog's models.
 
+- The example project runs both at once (roadmap step 8, [ADR 0031](docs/adr/0031-a-contract-version-is-routed-by-single-unless-local-first-is-named.md) Decision 3): `hosts.primary` holds both apps and serves catalog, which `hosts.catalog_alone` serves as well from the same database, and `hosts.front` holds lending alone and lists both under `local-first`. A test moves an idempotent call to the second host and leaves a call that is not idempotent where it failed, and the guide shows the move of catalog out of the first host.
+
 ### Changed
 
 - The conformance run of this repository conforms (roadmap step 8, [ADR 0037](docs/adr/0037-the-example-apps-show-a-change-of-mode.md)): a test that runs the example project attached and detached cites OVR-5, spec 00 joins the enforced documents, and spec 06 says that OVR-4 and OVR-5 have no case and are verified by the implementation's own tests. The run's `suite.tests` hash now covers `examples/` as well as `tests/`, apart from `__pycache__` and `examples/.data`.
