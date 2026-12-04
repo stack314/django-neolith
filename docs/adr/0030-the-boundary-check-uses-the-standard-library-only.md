@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - Narrowed by [0035](0035-the-boundary-check-reads-every-name-python-imports.md) (Decision 1)
+- Narrowed by [0038](0038-two-sentences-of-accepted-records-say-less-than-their-own-decisions-need.md) (Decision 2)
 - **Accepted:** 2026-11-19
 - **Date:** 2026-11-18
 
