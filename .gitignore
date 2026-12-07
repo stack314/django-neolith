@@ -11,3 +11,4 @@ dist/
 htmlcov/
 spec-report.json
 .wrangler/
+examples/.data/

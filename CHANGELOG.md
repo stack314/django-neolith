@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-04
+
+### Added
+
+- An example project in `examples/`, carried by the sdist and not the wheel (roadmap step 8, [ADR 0037](docs/adr/0037-the-example-apps-show-a-change-of-mode.md)): the apps `catalog` and `lending` of a lending library, which run attached in one host and detached in two, with the same app code and only the deployer's settings module and environment changed, and a guide. `neolith check` passes under each host module, and fails under the one that hosts both apps when a lending view reaches into catalog's models.
+
+- The example project runs both at once (roadmap step 8, [ADR 0031](docs/adr/0031-a-contract-version-is-routed-by-single-unless-local-first-is-named.md) Decision 3): `hosts.primary` holds both apps and serves catalog, which `hosts.catalog_alone` serves as well from the same database, and `hosts.front` holds lending alone and lists both under `local-first`. A test moves an idempotent call to the second host and leaves a call that is not idempotent where it failed, and the guide shows the move of catalog out of the first host.
+
+### Changed
+
+- The conformance run of this repository conforms (roadmap step 8, [ADR 0037](docs/adr/0037-the-example-apps-show-a-change-of-mode.md)): a test that runs the example project attached and detached cites OVR-5, spec 00 joins the enforced documents, and spec 06 says that OVR-4 and OVR-5 have no case and are verified by the implementation's own tests. The run's `suite.tests` hash now covers `examples/` as well as `tests/`, apart from `__pycache__` and `examples/.data`.
+
+### Fixed
+
+- Boot closes the SQLite connection Django drops when a database file cannot be read, so the warning no longer lands on a later test on Python 3.13 and newer.
+
 ## [0.1.0a4] - 2026-11-26
 
 ### Added
@@ -85,7 +101,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Each app's database (spec 05, [ADR 0009](docs/adr/0009-one-database-alias-per-app.md)): a hosted app that declares the `database` resource lives on its own alias, named by its label. `neolith.routers.AppRouter` keeps its models there and sends every other label to `default`, from labels alone: reads, writes and migrations go to the label's home, and relations are allowed only within one home, so two apps cannot share a transaction. Set-up refuses a hosted app with models and no `database` (`neolith.E014`) and a table name that `default`'s backend shortened (`neolith.E017`).
 - Runtime dependency on Pydantic v2 ([ADR 0006](docs/adr/0006-contracts-are-typed-and-published-as-openapi.md)).
 
-[Unreleased]: https://github.com/stack314/django-neolith/compare/v0.1.0a4...main
+[Unreleased]: https://github.com/stack314/django-neolith/compare/v0.1.0...main
+[0.1.0]: https://github.com/stack314/django-neolith/releases/tag/v0.1.0
 [0.1.0a4]: https://github.com/stack314/django-neolith/releases/tag/v0.1.0a4
 [0.1.0a3]: https://github.com/stack314/django-neolith/releases/tag/v0.1.0a3
 [0.1.0a2]: https://github.com/stack314/django-neolith/releases/tag/v0.1.0a2

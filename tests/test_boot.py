@@ -168,6 +168,36 @@ def test_a_file_sqlite_cannot_read_is_refused_as_unreadable(
     assert found[0][1].startswith("database default cannot be read: ")
 
 
+_OWN_MADE: list[sqlite3.Connection] = []
+
+
+class _Own(sqlite3.Connection):
+    """A project's own connection class, named by ``OPTIONS["factory"]``."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401
+        super().__init__(*args, **kwargs)
+        _OWN_MADE.append(self)
+
+
+@pytest.mark.parametrize(
+    "make", [None, _not_a_database], ids=["read", "not a database"]
+)
+def test_boot_opens_through_a_project_factory_and_closes_what_it_opened(
+    tmp_path: Path, make: Callable[[Path], None] | None
+) -> None:
+    path = tmp_path / "own.sqlite3"
+    if make is None:
+        migrated(path, "contenttypes")
+    else:
+        make(path)
+    _OWN_MADE.clear()
+    read(NAME=str(path), OPTIONS={"factory": _Own})
+    assert _OWN_MADE, "Boot did not open the connection through the project's factory"
+    for connection in _OWN_MADE:
+        with pytest.raises(sqlite3.ProgrammingError):
+            connection.total_changes  # noqa: B018  # raises once the connection is closed
+
+
 @pytest.mark.spec("APP-32")
 def test_an_in_memory_uri_that_names_a_real_file_is_refused_as_in_memory(
     tmp_path: Path,
