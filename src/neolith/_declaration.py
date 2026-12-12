@@ -416,6 +416,14 @@ def _give(cls: type[NeolithAppConfig], attribute: str, value: object) -> None:
             f"class, and setting it raised {_naming.cause(error)}; the class's "
             "metaclass must let neolith set it"
         ) from error
+    if attribute == _SNAPSHOT_ATTR and (
+        _naming.entry(_naming.namespace(cls), attribute) is not value
+    ):
+        raise DeclarationError(
+            f"app {_class_name(cls)}: {attribute}: neolith sets the checked "
+            "declaration on the class, and the class does not keep it; the "
+            "class's metaclass must let neolith set it"
+        )
 
 
 def _check(cls: type[NeolithAppConfig]) -> tuple[list[str], Declaration | None]:

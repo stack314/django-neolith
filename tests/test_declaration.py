@@ -497,6 +497,12 @@ class _RefusesTheSnapshot(type):
         super().__setattr__(name, value)
 
 
+class _DropsTheSnapshot(type):
+    def __setattr__(cls, name: str, value: object) -> None:
+        if name != _SNAPSHOT_ATTR:
+            super().__setattr__(name, value)
+
+
 def _mixin(metaclass: type) -> type:
     return cast("type", metaclass("Mixin", (), {"__module__": __name__}))
 
@@ -569,6 +575,17 @@ def test_a_metaclass_that_refuses_what_neolith_sets_is_refused_by_name(
         _declare(namespace, _mixin(metaclass), name=name)
     assert str(raised.value) == f"app {__name__}.{name}: {refusal}"
     assert type(raised.value.__cause__) is not DeclarationError
+
+
+def test_a_metaclass_that_drops_the_snapshot_is_refused_by_name() -> None:
+    """A write that returns without raising but is not kept is refused as a
+    write that raised is (K2), not found missing at the first use."""
+    with pytest.raises(DeclarationError) as raised:
+        _declare(_valid(default=True), _mixin(_DropsTheSnapshot))
+    assert str(raised.value) == (
+        f"app {__name__}.StockConfig: {_SNAPSHOT_ATTR}: neolith sets the checked "
+        "declaration on the class, and the class does not keep it" + _LET_IT
+    )
 
 
 @pytest.mark.spec("APP-6", "APP-7")
