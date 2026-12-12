@@ -24,7 +24,6 @@ from django.contrib.auth import middleware as auth_middleware
 from django.contrib.sessions.models import Session
 from django.core.cache import cache
 from django.core.exceptions import ImproperlyConfigured
-from django.core.handlers.asgi import ASGIHandler
 from django.core.handlers.wsgi import WSGIHandler
 from django.db import connections
 from django.db.backends.signals import connection_created
@@ -32,6 +31,7 @@ from django.test import Client, override_settings
 
 from neolith import _principal
 from tests import host_apps, request_site
+from tests.asgi_call import call_asgi
 from tests.host_apps.couriers import services as courier_services
 from tests.host_apps.web import principals as views
 
@@ -136,7 +136,7 @@ async def _asgi(
             before()
         sent.append(message)
 
-    await ASGIHandler()(scope, receive, send)
+    await call_asgi(scope, receive, send)
     start = next(m for m in sent if m["type"] == "http.response.start")
     body = b"".join(
         m.get("body", b"") for m in sent if m["type"] == "http.response.body"

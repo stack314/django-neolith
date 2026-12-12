@@ -30,13 +30,13 @@ import pytest
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from django.core.handlers import base
-from django.core.handlers.asgi import ASGIHandler
 from django.core.handlers.wsgi import WSGIHandler
 from django.test import RequestFactory, override_settings
 
 from neolith import _context
 from neolith.middleware import RootMiddleware
 from tests import host_apps, request_site
+from tests.asgi_call import call_asgi
 from tests.host_apps.couriers import services as courier_services
 from tests.hosting import in_fresh_process
 
@@ -171,7 +171,7 @@ async def _asgi(
         if on_send_async is not None:
             await on_send_async(message)
 
-    await ASGIHandler()(_scope(path), receive, send)
+    await call_asgi(_scope(path), receive, send)
     status = next(m["status"] for m in sent if m["type"] == "http.response.start")
     body = b"".join(
         m.get("body", b"") for m in sent if m["type"] == "http.response.body"
@@ -492,7 +492,7 @@ async def _asgi_unsent(path: str, gone: asyncio.Event) -> None:
     async def send(message: Mapping[str, Any]) -> None:
         sent.append(message)
 
-    await ASGIHandler()(_scope(path), receive, send)
+    await call_asgi(_scope(path), receive, send)
     assert sent == []
 
 
