@@ -95,7 +95,7 @@ These rules apply to documentation, docstrings, error messages, commit messages 
 
 ## Privacy
 
-- **X1.** Nothing committed or posted to this repository refers to private or environment-specific things: internal or chat links, session links, hostnames, machine or hardware names, personal file paths, or credentials. This includes commit trailers that carry such references, which must be removed before pushing. Ordinary trailers such as `Co-authored-by` are fine.
+- **X1.** Nothing committed or posted to this repository refers to private or environment-specific things: private or internal links, hostnames, machine or hardware names, personal file paths, or credentials. This includes commit trailers that carry such references, which must be removed before pushing. Ordinary trailers such as `Co-authored-by` are fine.
 
 ## Commits and pull requests
 
