@@ -59,7 +59,8 @@ test = [
     "pytest-django>=4.11",
     "packaging>=25",
     "markdown-it-py==4.2.0",
-    "hypothesis>=6.170",
+    # hypothesis 6.172 removed conjecture.utils.many, which hypothesis-jsonschema 0.23.2 (the newest) calls.
+    "hypothesis>=6.170,<6.172",
     "hypothesis-jsonschema>=0.23.2",
     "jsonschema>=4.26",
     # The property test checks "date" and "date-time" formats; jsonschema needs
