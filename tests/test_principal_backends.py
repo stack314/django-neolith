@@ -1234,7 +1234,7 @@ def _models() -> dict[str, type]:
         attrs = {"__module__": __name__, "Meta": meta, **fields}
         return type(name, bases or (models.Model,), attrs)
 
-    class OwnAuto(models.BigAutoField):  # type: ignore[type-arg]
+    class OwnAuto(models.BigAutoField):
         pass
 
     person = model("Person")

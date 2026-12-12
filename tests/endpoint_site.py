@@ -22,7 +22,6 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import pytest
-from django.core.handlers.asgi import ASGIHandler
 from django.core.handlers.wsgi import WSGIHandler
 from django.http import HttpRequest
 from pydantic import BaseModel
@@ -41,6 +40,7 @@ from neolith import (
 )
 from neolith._connector import Connector, InProcess
 from neolith.callers import CallerBackend, SharedSecretBackend
+from tests.asgi_call import call_asgi
 
 MODES = ("wsgi", "asgi")
 LEDGER = "ledger.v1"
@@ -335,7 +335,7 @@ async def _asgi(
         "client": ("127.0.0.1", 50000),
         "server": ("testserver", 80),
     }
-    await ASGIHandler()(scope, receive, send)
+    await call_asgi(scope, receive, send)
     start = next(m for m in sent if m["type"] == "http.response.start")
     content = b"".join(
         m.get("body", b"") for m in sent if m["type"] == "http.response.body"

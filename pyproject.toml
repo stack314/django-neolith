@@ -59,7 +59,8 @@ test = [
     "pytest-django>=4.11",
     "packaging>=25",
     "markdown-it-py==4.2.0",
-    "hypothesis>=6.170",
+    # hypothesis 6.172 removed conjecture.utils.many, which hypothesis-jsonschema 0.23.2 (the newest) calls.
+    "hypothesis>=6.170,<6.172",
     "hypothesis-jsonschema>=0.23.2",
     "jsonschema>=4.26",
     # The property test checks "date" and "date-time" formats; jsonschema needs
@@ -80,7 +81,8 @@ docs = [
     "pydata-sphinx-theme==0.24.0; python_version >= '3.13'",
     "markdown-it-py==4.2.0",
 ]
-lint = ["ruff>=0.14", "mypy>=1.18", "django-stubs>=5.2", "types-jsonschema>=4.26"]
+# django-stubs 6.1.3 types ASGIHandler with asgiref's scope and OutputWrapper apart from TextIOBase; older stubs reject the code that fits it.
+lint = ["ruff>=0.14", "mypy>=1.18", "django-stubs>=6.1.3", "types-jsonschema>=4.26"]
 dev = [{ include-group = "test" }, { include-group = "lint" }]
 
 [tool.hatch.version]
