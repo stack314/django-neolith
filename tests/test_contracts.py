@@ -2452,6 +2452,71 @@ def test_description_names_each_record_once() -> None:
     assert properties["placed"]["format"] == "date-time"
 
 
+# Attributes neolith sets on a declaration
+
+
+class _Refuses(type(Protocol)):  # type: ignore[misc]
+    def __setattr__(cls, name: str, value: object) -> None:
+        if name.startswith("__neolith"):
+            raise TypeError("blocked " + name)
+        super().__setattr__(name, value)
+
+
+class _Drops(type(Protocol)):  # type: ignore[misc]
+    def __setattr__(cls, name: str, value: object) -> None:
+        if not name.startswith("__neolith"):
+            super().__setattr__(name, value)
+
+
+_WRITE = (
+    "contract refusal.v1: neolith sets __neolith_contract__ on {name}, and "
+    "{what}; the declaration's metaclass must let neolith set it"
+)
+
+
+@pytest.mark.spec("CON-53")
+@pytest.mark.parametrize(
+    ("metaclass", "what"),
+    [
+        (_Refuses, "setting it raised TypeError: blocked __neolith_contract__"),
+        (_Drops, "the class does not keep it"),
+    ],
+    ids=["raises", "drops"],
+)
+def test_a_declaration_that_refuses_the_contract_is_rejected_by_name(
+    metaclass: type, what: str
+) -> None:
+    """A metaclass that raises on, or silently drops, the write is rejected
+    with the contract and the cause, never with its own exception (K2)."""
+
+    class Refusing(Protocol, metaclass=metaclass):  # type: ignore[metaclass]
+        @action
+        def ping(self, request: Ping) -> Pong: ...
+
+    with pytest.raises(ContractDefinitionError) as raised:
+        contract("refusal.v1")(cast("Any", Refusing))
+    assert str(raised.value) == _WRITE.format(name=Refusing.__qualname__, what=what)
+    assert "__neolith_contract__" not in vars(Refusing)
+
+
+@pytest.mark.spec("CON-53")
+def test_a_declaration_that_keeps_the_contract_is_still_accepted() -> None:
+    """The nearest legitimate shape: a metaclass with its own __setattr__ that
+    passes the write through."""
+
+    class Passes(type(Protocol)):  # type: ignore[misc]
+        def __setattr__(cls, name: str, value: object) -> None:
+            super().__setattr__(name, value)
+
+    class Kept(Protocol, metaclass=Passes):
+        @action
+        def ping(self, request: Ping) -> Pong: ...
+
+    assert (
+        Contract.of(contract("refusal.v1")(cast("Any", Kept))).identity == "refusal.v1"
+    )
+
+
 # Implementations
 
 
