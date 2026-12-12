@@ -128,7 +128,7 @@ If `PY_FLOOR` or `PY_NEWEST` is not installed, use the closest Python you have, 
     git log --format='%s' "v${PREVIOUS}..origin/${BRANCH}" | grep -E '^[a-z]+(\([^)]*\))?!:'
     ```
 - [ ] `README.md`. This file is also the description on PyPI.
-  - [ ] The status line: `**Status: <status> (<VERSION>). The API may change before <next minor or 1.0>.**`, with the right status word.
+  - [ ] The status line: `**Status: <status> (<VERSION>). The API may change before <for a pre-release, the release it leads to; otherwise 1.0>.**`, with the right status word.
   - [ ] The install line: `pip install --pre django-neolith` while the release is a pre-release. *Recommendation:* for a final release, decide whether `--pre` stays, since it also admits pre-release versions of the dependencies.
   - [ ] The *Features* list, its "Not yet in this version" line and the example describe only what this version contains, as the changelog lists it up to this version. Between releases, `main` keeps this README, so it must not describe unreleased API.
   - [ ] The specification's status in *Links* matches `spec/README.md`.
@@ -177,7 +177,7 @@ Run every check on the tip of the release branch after the version pull request 
     "$WORK/test-$DJANGO/bin/python" scripts/spec_trace.py --report "$WORK/spec-$DJANGO.json" | tail -1
   done
   ```
-  Expected: pytest reports no failures and no errors; the tests of the `docs` group are skipped, since that group is not installed. The trace ends with `0 problems`.
+  Expected: pytest reports no failures and no errors. Skipped: the tests of the `docs` group, since that group is not installed, and, on Python before 3.15, the lazy-import test in `tests/test_check_source.py`. The trace ends with `0 problems`.
 - [ ] Lint, formatting and types.
   ```
   "$PY_NEWEST" -m venv "$WORK/dev"
