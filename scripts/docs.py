@@ -1751,61 +1751,87 @@ def project_name(root: Path) -> str:
 def releases_from(index: object, project: str) -> tuple[list[Release], list[str]]:
     """The releases to publish, from PyPI's JSON description of ``project``.
 
-    For each series ``X.Y``, the newest final release whose sdist is not
-    yanked, newest series first. A final release must have exactly one sdist,
-    named as PEP 625 names it, on PyPI's file host over https, with a sha256.
+    For each series ``X.Y``, the newest final release that has files and is
+    not yanked, newest series first. A release with no file left, or whose
+    every file is yanked, is passed over. The one chosen must have exactly one
+    sdist, not yanked, named as PEP 625 names it, at PyPI's address for it
+    (``_PYPI_FILE``), with a sha256; if it has not, its series is a problem,
+    and no older release stands in for it. Releases older than the one
+    chosen are not read.
 
     Returns:
         The releases, and one line per problem, among them none to publish.
     """
-    problems: list[str] = []
     stem = re.sub(r"[-_.]+", "_", project).lower()
     found = index.get("releases") if isinstance(index, dict) else None
     if not isinstance(found, dict):
         return [], [f"PyPI: no releases in the description of {project}"]
-    newest: dict[tuple[int, int], tuple[int, Release]] = {}
+    series: dict[tuple[int, int], list[tuple[int, str, object]]] = {}
     for version, files in found.items():
         matched = _FINAL.fullmatch(str(version))
-        if matched is None:
-            continue
-        sdists = [
-            entry
-            for entry in (files if isinstance(files, list) else [])
-            if isinstance(entry, dict) and entry.get("packagetype") == "sdist"
-        ]
-        if len(sdists) != 1:
-            problems.append(f"PyPI: {project} {version} has {len(sdists)} sdists")
-            continue
-        sdist = sdists[0]
-        yanked = sdist.get("yanked")
-        if yanked is True:
-            continue
-        url = sdist.get("url")
-        url = url if isinstance(url, str) else ""
-        digests = sdist.get("digests")
-        digest = digests.get("sha256") if isinstance(digests, dict) else None
-        digest = digest if isinstance(digest, str) else ""
-        said = []
-        if yanked is not False:
-            said.append("not marked yanked or not")
-        if sdist.get("filename") != f"{stem}-{version}.tar.gz":
-            said.append(f"named {sdist.get('filename')!r}")
-        if not url.startswith(PYPI_FILES):
-            said.append(f"at {url!r}, not under {PYPI_FILES}")
-        if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
-            said.append("without a sha256")
-        if said:
-            problems.append(
-                f"PyPI: the sdist of {project} {version} is " + ", ".join(said)
-            )
-            continue
-        major, minor, patch = (int(part) for part in matched.groups())
-        if (major, minor) not in newest or newest[major, minor][0] < patch:
-            newest[major, minor] = (patch, Release(str(version), url, digest))
-    releases = [newest[key][1] for key in sorted(newest, reverse=True)]
-    if not releases:
+        if matched is not None:
+            major, minor, patch = (int(part) for part in matched.groups())
+            series.setdefault((major, minor), []).append((patch, str(version), files))
+    releases: list[Release] = []
+    problems: list[str] = []
+    for key in sorted(series, reverse=True):
+        for _, version, files in sorted(series[key], reverse=True):
+            entries = files if isinstance(files, list) else [files]
+            # True too when no file is left.
+            if all(
+                isinstance(entry, dict) and entry.get("yanked") is True
+                for entry in entries
+            ):
+                continue
+            release, said = _sdist_release(entries, version, stem)
+            if release is None:
+                problems.append(f"PyPI: {project} {version}: " + ", ".join(said))
+            else:
+                releases.append(release)
+            break
+    if not releases and not problems:
         problems.append(f"PyPI: no final release of {project} to publish")
     return releases, problems
+
+
+#: Where PyPI keeps a file: its blake2b-256 digest in three parts, then its
+#: name.
+_PYPI_FILE = re.compile(
+    re.escape(PYPI_FILES) + r"packages/[0-9a-f]{2}/[0-9a-f]{2}/[0-9a-f]{60}/(.+)"
+)
+
+
+def _sdist_release(
+    entries: list[object], version: str, stem: str
+) -> tuple[Release | None, list[str]]:
+    """The release ``version`` from its files on PyPI, or what is wrong."""
+    sdists = [
+        entry
+        for entry in entries
+        if isinstance(entry, dict) and entry.get("packagetype") == "sdist"
+    ]
+    if len(sdists) != 1:
+        return None, [f"{len(sdists)} sdists"]
+    sdist = sdists[0]
+    name = f"{stem}-{version}.tar.gz"
+    url = sdist.get("url")
+    url = url if isinstance(url, str) else ""
+    digests = sdist.get("digests")
+    digest = digests.get("sha256") if isinstance(digests, dict) else None
+    digest = digest if isinstance(digest, str) else ""
+    said = []
+    if sdist.get("yanked") is not False:
+        said.append("its sdist is yanked or has no yanked flag")
+    if sdist.get("filename") != name:
+        said.append(f"its sdist is named {sdist.get('filename')!r}, not {name!r}")
+    address = _PYPI_FILE.fullmatch(url)
+    if address is None or address[1] != name:
+        said.append(f"its sdist is at {url!r}, not at PyPI's address for {name}")
+    if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+        said.append("its sdist has no sha256")
+    if said:
+        return None, said
+    return Release(version, url, digest), []
 
 
 def _download(url: str) -> bytes:
@@ -1828,6 +1854,12 @@ def fetch_releases(project: str) -> tuple[list[Release], list[str]]:
     except (OSError, ValueError) as error:
         return [], [f"PyPI: cannot read {url}: {error}"]
     return releases_from(index, project)
+
+
+#: The prefixes of the variables a release's build does not inherit: git's,
+#: Python's, Django's and this script's own, each of which could make the
+#: build read files other than the release's or build as a development one.
+_UNINHERITED = ("GIT_", "PYTHON", "DJANGO_", "NEOLITH_")
 
 
 def _step(args: Sequence[str], cwd: Path, env: Mapping[str, str]) -> list[str]:
@@ -1853,9 +1885,10 @@ def release_build(
     compared with PyPI's. It holds every file git tracks at the release's tag
     (``scripts/sdist_check.py``). A venv there gets the release's ``docs``
     group and the Django this interpreter has, and the release's own
-    ``scripts/docs.py check`` builds and checks its site. The build sees no
-    ``DEVELOPMENT_VARIABLE``, ``PYTHONPATH`` or git repository around it, so
-    it is a release build of the release's files alone.
+    ``scripts/docs.py check`` builds and checks its site. The build inherits
+    no variable of ``_UNINHERITED``'s prefixes (``DEVELOPMENT_VARIABLE`` among
+    them) and no ``VIRTUAL_ENV``, and sees no git repository around it, so it
+    is a release build of the release's files alone.
 
     Returns:
         The HTML, the release's source tree, and one line per problem; the
@@ -1909,7 +1942,7 @@ def release_build(
     env = {
         key: value
         for key, value in os.environ.items()
-        if key not in (DEVELOPMENT_VARIABLE, "PYTHONPATH")
+        if not key.startswith(_UNINHERITED) and key != "VIRTUAL_ENV"
     }
     env["GIT_CEILING_DIRECTORIES"] = str(home)
     python = home / "venv" / "bin" / "python"

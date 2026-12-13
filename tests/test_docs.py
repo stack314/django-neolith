@@ -2181,12 +2181,16 @@ def test_publishing_restores_the_variable_it_set(
     assert os.environ[docs.DEVELOPMENT_VARIABLE] == "0"
 
 
+#: PyPI's address for a file, without its name.
+_URL = "https://files.pythonhosted.org/packages/ab/cd/" + "e" * 60
+
+
 def _sdist(version: str, **changes: object) -> dict[str, object]:
     """PyPI's description of the sdist of ``version``, as its JSON API gives it."""
     entry: dict[str, object] = {
         "filename": f"django_neolith-{version}.tar.gz",
         "packagetype": "sdist",
-        "url": f"https://files.pythonhosted.org/packages/ab/django_neolith-{version}.tar.gz",
+        "url": f"{_URL}/django_neolith-{version}.tar.gz",
         "digests": {"sha256": "a" * 64, "md5": "b" * 32},
         "yanked": False,
     }
@@ -2267,35 +2271,74 @@ def test_a_yanked_release_is_not_published_and_its_series_falls_back() -> None:
     assert [release.version for release in releases] == ["0.1.0"]
 
 
+def test_a_release_with_no_file_left_or_every_file_yanked_is_passed_over() -> None:
+    index = _index(
+        **{
+            "0.1.0": [_sdist("0.1.0")],
+            "0.1.1": [],
+            "0.1.2": [_sdist("0.1.2", yanked=True), _wheel("0.1.2") | {"yanked": True}],
+            "0.1.3": [_sdist("0.1.3", yanked=True), _sdist("0.1.3", yanked=True)],
+        }
+    )
+    releases, problems = docs.releases_from(index, "django-neolith")
+    assert problems == []
+    assert [release.version for release in releases] == ["0.1.0"]
+
+
+def test_a_release_older_than_the_one_chosen_is_not_read() -> None:
+    index = _index(
+        **{
+            "0.1.0": [_sdist("0.1.0", filename="x"), _sdist("0.1.0")],
+            "0.1.1": [_sdist("0.1.1", url="https://example.org/")],
+            "0.1.2": [_wheel("0.1.2"), _sdist("0.1.2")],
+        }
+    )
+    releases, problems = docs.releases_from(index, "django-neolith")
+    assert problems == []
+    assert [release.version for release in releases] == ["0.1.2"]
+
+
 @pytest.mark.parametrize(
     ("files", "problem"),
     [
-        ([_wheel("0.1.1")], "has 0 sdists"),
-        ([_sdist("0.1.1"), _sdist("0.1.1")], "has 2 sdists"),
-        ([_sdist("0.1.1", yanked=None)], "not marked yanked or not"),
-        ([_sdist("0.1.1", yanked="no")], "not marked yanked or not"),
+        ([_wheel("0.1.1")], "0 sdists"),
+        ([_sdist("0.1.1"), _sdist("0.1.1")], "2 sdists"),
+        ([_sdist("0.1.1"), _sdist("0.1.1", yanked=True)], "2 sdists"),
+        ([_sdist("0.1.1", yanked=True), _wheel("0.1.1")], "sdist is yanked"),
+        ([_sdist("0.1.1", yanked=None)], "has no yanked flag"),
+        ([_sdist("0.1.1", yanked="no")], "has no yanked flag"),
         ([_sdist("0.1.1", filename="other-0.1.1.tar.gz")], "named 'other-0.1.1"),
         ([_sdist("0.1.1", filename="django_neolith-0.1.1.zip")], "named"),
-        ([_sdist("0.1.1", url="http://files.pythonhosted.org/x.tar.gz")], "at 'http:"),
-        ([_sdist("0.1.1", url="https://example.org/x.tar.gz")], "not under https"),
-        ([_sdist("0.1.1", url=None)], "at '', not under"),
-        ([_sdist("0.1.1", digests={"md5": "b" * 32})], "without a sha256"),
-        ([_sdist("0.1.1", digests={"sha256": "A" * 64})], "without a sha256"),
-        ([_sdist("0.1.1", digests={"sha256": "a" * 63})], "without a sha256"),
-        ([_sdist("0.1.1", digests="a" * 64)], "without a sha256"),
+        ([_sdist("0.1.1", url=None)], "at '', not at PyPI's address"),
+        ([_sdist("0.1.1", url=_URL.replace("https", "http") + "/x")], "not at PyPI"),
+        ([_sdist("0.1.1", url="https://example.org/x.tar.gz")], "not at PyPI"),
+        ([_sdist("0.1.1", url=_URL + "/django_neolith-0.1.0.tar.gz")], "not at PyPI"),
+        ([_sdist("0.1.1", url=_URL + "/../django_neolith-0.1.1.tar.gz")], "not at"),
+        ([_sdist("0.1.1", url=_URL + "/django_neolith-0.1.1.tar.gz\n")], "not at"),
+        ([_sdist("0.1.1", url=_URL + "/django_neolith-0.1.1.tar.gz?x")], "not at"),
+        (
+            [_sdist("0.1.1", url=_URL[:-1] + "/django_neolith-0.1.1.tar.gz")],
+            "not at PyPI",
+        ),
+        ([_sdist("0.1.1", digests={"md5": "b" * 32})], "has no sha256"),
+        ([_sdist("0.1.1", digests={"sha256": "A" * 64})], "has no sha256"),
+        ([_sdist("0.1.1", digests={"sha256": "a" * 63})], "has no sha256"),
+        ([_sdist("0.1.1", digests="a" * 64)], "has no sha256"),
     ],
 )
-def test_a_final_release_without_one_sound_sdist_is_a_problem(
+def test_the_chosen_release_without_one_sound_sdist_is_a_problem(
     files: list[dict[str, object]], problem: str
 ) -> None:
-    index = _index(**{"0.1.0": [_sdist("0.1.0")], "0.1.1": files})
+    index = _index(
+        **{"0.1.0": [_sdist("0.1.0")], "0.1.1": files, "0.2.0": [_sdist("0.2.0")]}
+    )
     releases, problems = docs.releases_from(index, "django-neolith")
     assert len(problems) == 1, problems
-    assert problems[0].startswith("PyPI: ")
-    assert "django-neolith 0.1.1" in problems[0]
+    assert problems[0].startswith("PyPI: django-neolith 0.1.1: ")
     assert problem in problems[0]
-    # The release before it is still found, and the problem fails publishing.
-    assert [release.version for release in releases] == ["0.1.0"]
+    # No older release stands in for it, other series are still found, and
+    # the problem fails publishing.
+    assert [release.version for release in releases] == ["0.2.0"]
 
 
 @pytest.mark.parametrize(
@@ -2310,7 +2353,8 @@ def test_no_final_release_to_publish_is_a_problem(index: object) -> None:
 
 
 def test_pypi_names_the_sdist_as_pep_625_does() -> None:
-    index = _index(**{"1.0.0": [_sdist("1.0.0", filename="my_pkg_name-1.0.0.tar.gz")]})
+    name = "my_pkg_name-1.0.0.tar.gz"
+    index = _index(**{"1.0.0": [_sdist("1.0.0", filename=name, url=f"{_URL}/{name}")]})
     releases, problems = docs.releases_from(index, "My.Pkg-_Name")
     assert problems == []
     assert [release.version for release in releases] == ["1.0.0"]
@@ -2403,7 +2447,19 @@ def test_a_release_is_built_from_its_sdist_with_its_own_script_as_a_release(
     release = _release_of(data)
     monkeypatch.setattr(docs, "_download", lambda url: data)
     monkeypatch.setenv(docs.DEVELOPMENT_VARIABLE, "1")
-    monkeypatch.setenv("PYTHONPATH", str(ROOT / "src"))
+    leaks = {
+        "PYTHONPATH": str(ROOT / "src"),
+        "PYTHONHOME": "/x",
+        "PYTHONSTARTUP": "/x.py",
+        "GIT_DIR": str(ROOT / ".git"),
+        "GIT_WORK_TREE": str(ROOT),
+        "DJANGO_SETTINGS_MODULE": "x",
+        "NEOLITH_ANYTHING": "1",
+        "VIRTUAL_ENV": "/x",
+    }
+    kept = {"PIP_INDEX_URL": "https://pypi.org/simple", "HTTPS_PROXY": "http://p"}
+    for key, value in (leaks | kept).items():
+        monkeypatch.setenv(key, value)
     calls = _fake_steps(monkeypatch, _RELEASED_HOME)
     # A directory left by an earlier run is replaced.
     stale = tmp_path / "releases" / "0.1.0" / "stale"
@@ -2435,7 +2491,9 @@ def test_a_release_is_built_from_its_sdist_with_its_own_script_as_a_release(
     for _, cwd, env in calls:
         assert cwd == source
         assert docs.DEVELOPMENT_VARIABLE not in env
-        assert "PYTHONPATH" not in env
+        assert not leaks.keys() & env.keys()
+        assert kept.items() <= env.items()
+        assert env["PATH"] == os.environ["PATH"]
         assert env["GIT_CEILING_DIRECTORIES"] == str(home)
     assert os.environ[docs.DEVELOPMENT_VARIABLE] == "1"
 
