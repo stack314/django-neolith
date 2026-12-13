@@ -2836,9 +2836,17 @@ def _run(call: str, setup: str = "") -> list[str]:
 
 @_needs_sphinx
 def test_the_site_builds_and_passes_every_check(tmp_path: Path) -> None:
+    # A page of its own holds the {planned} block, so no page of the site
+    # needs one; the step is the first the roadmap lists.
+    step = re.search(
+        r"^\| (\d+) \|", (ROOT / "docs" / "roadmap.md").read_text("utf-8"), re.M
+    )
+    assert step, "the roadmap lists no step"
     extra = {
+        "extra/planned.md": "---\norphan: true\n---\n\n# Roadmap block\n\n"
+        f"```{{planned}} {step[1]}\nIt will ship.\n```\n",
         "extra/code.md": "---\norphan: true\n---\n\n# Code\n\n"
-        "The text `CON-1` stays code.\n\n## About CON-1\n\nThis heading stays one.\n"
+        "The text `CON-1` stays code.\n\n## About CON-1\n\nThis heading stays one.\n",
     }
     assert _run(f"docs.check(docs.ROOT, Path({str(tmp_path)!r}), {extra!r})") == []
     built = tmp_path / "html"
@@ -2872,8 +2880,8 @@ def test_the_site_builds_and_passes_every_check(tmp_path: Path) -> None:
     assert note in read("adr")
     assert note not in read("adr/0001-record-architecture-decisions")
     record = json.loads((tmp_path / docs.PLANNED_RECORD).read_text("utf-8"))
-    (ident,) = record["concepts/index.html"]
-    assert f'class="admonition planned" id="{ident}"' in read("concepts")
+    (ident,) = record["extra/planned/index.html"]
+    assert f'class="admonition planned" id="{ident}"' in read("extra/planned")
     assert 'href="../spec/00-overview/#ovr-5"' in read("concepts")
     for repo_path, site_path in docs.mirror_files(docs.ROOT).items():
         assert (built / site_path).read_bytes() == (ROOT / repo_path).read_bytes()
