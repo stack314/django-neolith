@@ -443,11 +443,12 @@ If a job fails before *Publish to PyPI* runs, nothing was published. See [sectio
   done
   ```
   Expected: `pypi: v<VERSION>`, the supported Python versions and the supported Django versions. Until a final release exists, the version badge shows the newest pre-release.
-- [ ] The documentation site at https://docs.stack314.com/neolith/ shows the release. It is built outside this repository, from a copy of its documents, so it changes only when that copy is refreshed.
+- [ ] The documentation site at https://docs.stack314.com/neolith/ shows a final release. Each build of `main` publishes the newest final release of each series `X.Y` from its sdist on PyPI (`scripts/docs.py publish`), so the build that ran when the release pull request merged ran before the upload. Pre-releases are not published.
   ```
-  curl -sL https://docs.stack314.com/neolith/project/changelog/ | grep -cF "[${VERSION}]"
+  curl -sL https://docs.stack314.com/neolith/versions.json | grep -cF "\"version\": \"${VERSION}\""
+  curl -sL https://docs.stack314.com/neolith/latest/project/changelog/ | grep -cF "[${VERSION}]"
   ```
-  Expected: a count of at least 1. If it is 0, ask for the site to be refreshed where it is built.
+  Expected, for a final release: a count of at least 1 from each. If either is 0, ask for the site to be built again from `main` where it is built.
 
 ## 7. The landing page
 
@@ -616,6 +617,8 @@ Then repeat section 5. Do not open the `.dev` pull request until the release is 
 **A bad release reached PyPI.** Yank it; do not delete it. On https://pypi.org/manage/project/django-neolith/releases/, open the version's *Options*, choose *Yank*, and give the reason. pip then skips it unless it is pinned exactly. Release a fixed version through the whole runbook. *Recommendation:* mark the changelog heading `## [<VERSION>] - <date> [YANKED]` in the fixed release's version pull request, as Keep a Changelog suggests, and add the reason to the top of the GitHub Release's notes.
 
 **The tag is on the wrong commit.** If the release workflow refused it ("is not on main" or "does not match `__version__`"), nothing was published: delete the tag as above and tag the right commit. If the wrong commit was published, the tag stays where it is, since it records what was published; treat it as a bad release.
+
+**The docs site's publish step fails on a release series that built before.** A release's files are frozen, but what its build installs besides its own pins floats, so an upstream release (Sphinx, the theme, a dependency of `.`) can add a warning that its `-W` check refuses; `publish` then exits 1 and nothing deploys, `dev/` included. Read the series' lines in the build log (`release X.Y: ...`), find the upstream release that caused it, and add `docs/site/constraints/<X.Y>.txt` by a pull request into the open release branch (`publish` reads it from the tree it builds, so it takes effect when that branch reaches `main`; if `main` must deploy sooner, ship it by the hotfix below), a pip constraints file that holds that package at the last version that built (for example `sphinx<9`). `publish` gives it to that series' install as `PIP_CONSTRAINT`, and to no other build. Check it with `python scripts/docs.py publish`.
 
 **A fix must ship while the open release branch holds work that is not ready.** Make a hotfix: a release of its own, on a second release branch made from `main` ([G8](../CONTRIBUTING.md#commits-and-pull-requests)). *Recommendation:* if the open release branch can be released as it stands, release it instead, since each pull request leaves it working.
 

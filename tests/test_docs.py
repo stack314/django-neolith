@@ -6,6 +6,7 @@ newer) and are skipped where it is not installed.
 """
 
 import ast
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -14,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import types
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -26,6 +28,15 @@ from scripts import citations, docs
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "https://github.com/stack314/django-neolith"
+#: The release the pure tests publish beside dev, and the one before it.
+RELEASE = docs.Release(
+    "0.1.0",
+    "https://files.pythonhosted.org/packages/39/43/45a1af8dfdf8c9677bfe17955b50"
+    "fa55aabb6cfdb3e86fb312358a58eccc/django_neolith-0.1.0.tar.gz",
+    "cc3635fffa6588174d28668822c5e8dccc579fd2363f9ab08550dcb999546fe2",
+)
+OLDER = docs.Release("0.0.9", "https://files.pythonhosted.org/o.tar.gz", "1" * 64)
+RELEASES = (RELEASE, OLDER)
 SHA = "0" * 40
 
 
@@ -1729,16 +1740,20 @@ def test_the_build_command_publishes_as_ci_does() -> None:
 
 
 def _published(tmp_path: Path) -> Path:
-    """A published site without Sphinx: an empty page for each staged page."""
+    """A published site without Sphinx: an empty page for each staged page.
+
+    Each is written under dev and under each release series.
+    """
     source = docs.stage(ROOT, tmp_path / "out").path
     site = tmp_path / "out" / "site"
     for page in source.rglob("*.md"):
         rel = page.relative_to(source).with_suffix("").as_posix()
         rel = rel.removesuffix("index").rstrip("/")
-        target = site / docs.DEV / rel / "index.html"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("<p>page</p>", encoding="utf-8")
-    for name, text in docs.root_files(ROOT).items():
+        for version in (docs.DEV, *(release.series for release in RELEASES)):
+            target = site / version / rel / "index.html"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("<p>page</p>", encoding="utf-8")
+    for name, text in docs.root_files(ROOT, RELEASES).items():
         (site / name).write_text(text, encoding="utf-8")
     return site
 
@@ -1747,17 +1762,21 @@ def test_the_published_site_has_every_root_file_and_no_problem(
     tmp_path: Path,
 ) -> None:
     site = _published(tmp_path)
-    assert sorted(docs.root_files(ROOT)) == [
-        "404.html",
-        "_redirects",
-        "llms.txt",
-        "versions.json",
-    ]
+    assert (
+        sorted(docs.root_files(ROOT, RELEASES))
+        == sorted(docs.ROOT_FILES)
+        == [
+            "404.html",
+            "_redirects",
+            "llms.txt",
+            "versions.json",
+        ]
+    )
     assert docs.root_problems(ROOT, site) == []
 
 
 def test_every_redirect_line_is_valid() -> None:
-    rules, problems = docs.redirect_rules(docs.root_files(ROOT)["_redirects"])
+    rules, problems = docs.redirect_rules(docs.root_files(ROOT, RELEASES)["_redirects"])
     assert problems == []
     assert len(rules) == len(docs.REDIRECTS)
     dynamic = [rule for rule in rules if rule.source.endswith("*")]
@@ -1836,7 +1855,7 @@ def _old_urls() -> list[str]:
 
 def test_every_old_url_reaches_a_page(tmp_path: Path) -> None:
     site = _published(tmp_path)
-    rules, _ = docs.redirect_rules(docs.root_files(ROOT)["_redirects"])
+    rules, _ = docs.redirect_rules(docs.root_files(ROOT, RELEASES)["_redirects"])
     # The live site answers each old URL without its slash too (a 307 to it).
     slashless = [url.removesuffix("/") for url in _old_urls()]
     assert set(_old_urls() + slashless) <= set(docs.old_urls(ROOT))
@@ -1850,7 +1869,7 @@ def test_every_old_url_reaches_a_page(tmp_path: Path) -> None:
 
 
 def test_every_static_source_with_a_slash_has_its_slashless_twin_first() -> None:
-    rules, _ = docs.redirect_rules(docs.root_files(ROOT)["_redirects"])
+    rules, _ = docs.redirect_rules(docs.root_files(ROOT, RELEASES)["_redirects"])
     static = [rule for rule in rules if not rule.source.endswith("*")]
     slashed = [rule for rule in static if rule.source.endswith("/")]
     assert len(static) == 2 * len(slashed)
@@ -1877,7 +1896,7 @@ def test_every_static_source_with_a_slash_has_its_slashless_twin_first() -> None
 def test_an_old_url_without_its_slash_leads_where_its_slashed_form_does(
     url: str,
 ) -> None:
-    rules, _ = docs.redirect_rules(docs.root_files(ROOT)["_redirects"])
+    rules, _ = docs.redirect_rules(docs.root_files(ROOT, RELEASES)["_redirects"])
     assert docs.follow(rules, url) == docs.follow(rules, url + "/")
     hops, _ = docs.follow(rules, "/neolith/reference/django-host")
     assert hops == [(301, f"{REPO}/blob/main/docs/django-host.md")]
@@ -1896,36 +1915,65 @@ def test_a_missing_slashless_twin_is_a_problem(tmp_path: Path) -> None:
 
 def test_record_0011_moves_permanently_to_its_new_name(tmp_path: Path) -> None:
     site = _published(tmp_path)
-    rules, _ = docs.redirect_rules(docs.root_files(ROOT)["_redirects"])
+    rules, _ = docs.redirect_rules(docs.root_files(ROOT, RELEASES)["_redirects"])
     new = "adr/0011-the-host-serves-contract-endpoints-itself/"
     hops, end = docs.follow(
         rules, "/neolith/decisions/0011-django-ninja-for-contract-endpoints/"
     )
-    assert hops == [(301, f"/neolith/latest/{new}"), (302, f"/neolith/dev/{new}")]
-    assert docs.asset(site, end) == site / "dev" / new / "index.html"
+    assert hops == [(301, f"/neolith/latest/{new}"), (302, f"/neolith/0.1/{new}")]
+    assert docs.asset(site, end) == site / "0.1" / new / "index.html"
 
 
-def test_the_home_and_latest_lead_to_dev_until_the_first_release(
+def test_the_home_and_latest_lead_to_the_newest_release_series(
     tmp_path: Path,
 ) -> None:
     site = _published(tmp_path)
-    rules, _ = docs.redirect_rules(docs.root_files(ROOT)["_redirects"])
+    rules, _ = docs.redirect_rules(docs.root_files(ROOT, RELEASES)["_redirects"])
     for start in ("/neolith", "/neolith/", "/neolith/latest", "/neolith/latest/"):
-        assert docs.follow(rules, start) == ([(302, "/neolith/dev/")], "/neolith/dev/")
+        assert docs.follow(rules, start) == ([(302, "/neolith/0.1/")], "/neolith/0.1/")
     assert docs.follow(rules, "/neolith/latest/spec/") == (
-        [(302, "/neolith/dev/spec/")],
-        "/neolith/dev/spec/",
+        [(302, "/neolith/0.1/spec/")],
+        "/neolith/0.1/spec/",
     )
-    # Every page of dev is reachable under latest.
-    for page in (site / "dev").rglob("index.html"):
-        rel = page.parent.relative_to(site / "dev").as_posix()
+    # Each version is served at its own path, with no redirect.
+    for version in ("dev", "0.1", "0.0"):
+        assert docs.follow(rules, f"/neolith/{version}/") == (
+            [],
+            f"/neolith/{version}/",
+        )
+    # Every page of the newest release is reachable under latest.
+    for page in (site / "0.1").rglob("index.html"):
+        rel = page.parent.relative_to(site / "0.1").as_posix()
         url = "/neolith/latest/" + ("" if rel == "." else rel + "/")
         _, end = docs.follow(rules, url)
         assert docs.asset(site, end) == page, url
 
 
+def test_the_old_urls_are_those_of_the_documents_latest_serves(
+    tmp_path: Path,
+) -> None:
+    # A record added on main after the newest release is not in that
+    # release, so it has no old URL to keep; the release's documents decide.
+    site = _published(tmp_path)
+    latest = tmp_path / "release"
+    (latest / "spec").mkdir(parents=True)
+    shutil.copytree(ROOT / "docs" / "adr", latest / "docs" / "adr")
+    newest = sorted((latest / "docs" / "adr").glob("[0-9]*.md"))[-1]
+    newest.unlink()
+    shutil.rmtree(site / "0.1" / "adr" / newest.stem)
+    old = f"/neolith/decisions/{newest.stem}/"
+    assert old in docs.old_urls(ROOT)
+    assert old not in docs.old_urls(latest)
+    assert docs.root_problems(ROOT, site, latest) == []
+    assert docs.root_problems(ROOT, site) == [
+        f"_redirects: {old.removesuffix('/')} leads to "
+        f"/neolith/0.1/adr/{newest.stem}, no page",
+        f"_redirects: {old} leads to /neolith/0.1/adr/{newest.stem}/, no page",
+    ]
+
+
 def test_the_page_kept_on_github_leads_there() -> None:
-    rules, _ = docs.redirect_rules(docs.root_files(ROOT)["_redirects"])
+    rules, _ = docs.redirect_rules(docs.root_files(ROOT, RELEASES)["_redirects"])
     hops, _ = docs.follow(rules, "/neolith/reference/django-host/")
     assert hops == [(301, f"{REPO}/blob/main/docs/django-host.md")]
     assert (ROOT / "docs" / "django-host.md").is_file()
@@ -1933,9 +1981,9 @@ def test_the_page_kept_on_github_leads_there() -> None:
 
 def test_a_redirect_to_no_page_is_a_problem(tmp_path: Path) -> None:
     site = _published(tmp_path)
-    shutil.rmtree(site / "dev" / "spec")
+    shutil.rmtree(site / "0.1" / "spec")
     said = docs.root_problems(ROOT, site)
-    assert "_redirects: /neolith/spec/ leads to /neolith/dev/spec/, no page" in said
+    assert "_redirects: /neolith/spec/ leads to /neolith/0.1/spec/, no page" in said
 
 
 def test_a_redirect_loop_is_a_problem() -> None:
@@ -1959,23 +2007,34 @@ def test_a_path_maps_to_its_asset_as_the_worker_serves_it(tmp_path: Path) -> Non
     assert docs.asset(site, "/neolith/../out/") is None
 
 
-def test_versions_lists_only_dev_before_the_first_release() -> None:
-    versions = json.loads(docs.root_files(ROOT)["versions.json"])
+def test_versions_lists_dev_then_each_release_series_newest_first() -> None:
+    versions = json.loads(docs.root_files(ROOT, RELEASES)["versions.json"])
     assert versions == [
-        {"name": "dev (not released)", "version": "dev", "url": "/neolith/dev/"}
+        {"name": "dev (not released)", "version": "dev", "url": "/neolith/dev/"},
+        {
+            "name": "0.1.0 (latest)",
+            "version": "0.1.0",
+            "url": "/neolith/0.1/",
+            "preferred": True,
+        },
+        {"name": "0.0.9", "version": "0.0.9", "url": "/neolith/0.0/"},
     ]
 
 
-def test_llms_txt_lists_the_dev_pages_and_says_they_are_not_released(
-    tmp_path: Path,
-) -> None:
-    text = docs.root_files(ROOT)["llms.txt"]
+def test_a_link_in_versions_json_to_no_page_is_a_problem(tmp_path: Path) -> None:
+    site = _published(tmp_path)
+    shutil.rmtree(site / "0.0")
+    assert docs.root_problems(ROOT, site) == ["versions.json: /neolith/0.0/, no page"]
+
+
+def test_llms_txt_lists_the_pages_of_the_newest_release(tmp_path: Path) -> None:
+    text = docs.root_files(ROOT, RELEASES)["llms.txt"]
     assert text.startswith("# Neolith\n\n> Neolith lets a Django app run")
-    assert "development version" in text
-    assert "not released" in text
+    assert "documents release 0.1.0, the newest" in text
+    assert f"not released, is under {docs.SITE_URL}dev/." in text
     links = re.findall(r"\]\(([^)]+)\)", text)
     assert len(links) >= 6
-    assert all(link.startswith(docs.SITE_URL + "dev/") for link in links)
+    assert all(link.startswith(docs.SITE_URL + "0.1/") for link in links)
     site = _published(tmp_path)
     for link in links:
         path = docs.BASE_PATH + "/" + link.removeprefix(docs.SITE_URL)
@@ -1984,21 +2043,24 @@ def test_llms_txt_lists_the_dev_pages_and_says_they_are_not_released(
 
 def test_a_link_in_llms_txt_to_no_page_is_a_problem(tmp_path: Path) -> None:
     site = _published(tmp_path)
-    shutil.rmtree(site / "dev" / "concepts")
+    shutil.rmtree(site / "0.1" / "concepts")
     assert docs.root_problems(ROOT, site) == [
-        f"llms.txt: links to {docs.SITE_URL}dev/concepts/, no page"
+        f"llms.txt: links to {docs.SITE_URL}0.1/concepts/, no page"
     ]
 
 
-def test_the_404_page_is_noindex_with_the_banner_and_the_footer(
+def test_the_404_page_is_noindex_with_the_footer_and_no_banner(
     tmp_path: Path,
 ) -> None:
-    text = docs.root_files(ROOT)["404.html"]
+    text = docs.root_files(ROOT, RELEASES)["404.html"]
     page = docs._Page()
     page.feed(text)
     page.close()
-    assert list(docs._page_problems(page, "404.html", development=True)) == []
-    assert page.hrefs == ["/neolith/dev/"]
+    assert list(docs._page_problems(page, "404.html", development=False)) == []
+    assert page.robots == ["noindex, nofollow"]
+    # It answers for every version, so it carries no version's banner.
+    assert docs.BANNER not in text
+    assert page.hrefs == ["/neolith/0.1/", "/neolith/dev/"]
     assert "<link" not in text
     assert "<script" not in text
 
@@ -2007,9 +2069,8 @@ def test_the_404_page_is_noindex_with_the_banner_and_the_footer(
     ("old", "new", "problem"),
     [
         ('content="noindex, nofollow"', 'content="all"', "no noindex"),
-        (docs.BANNER, "Hello.", "no development banner"),
         (docs.FOOTER, "Hello.", "no footer"),
-        ('href="/neolith/dev/"', 'href="/neolith/gone/"', "/neolith/gone/, no page"),
+        ('href="/neolith/0.1/"', 'href="/neolith/gone/"', "/neolith/gone/, no page"),
         ('href="/neolith/dev/"', 'href="dev/"', "dev/, not a path from the root"),
     ],
 )
@@ -2039,30 +2100,72 @@ def test_publishing_builds_a_development_version_whatever_the_version_says(
     monkeypatch.delenv(docs.DEVELOPMENT_VARIABLE, raising=False)
     seen: list[object] = []
 
-    def check(root: Path, out: Path, extra: object = None) -> list[str]:
-        seen.append(os.environ.get(docs.DEVELOPMENT_VARIABLE))
-        seen.append(docs.development_version("0.1.0"))
-        html = out / "html"
+    def fake_pages(html: Path) -> None:
         for rel in ("", "spec/", "concepts/", "reference/", "adr/", "project/"):
             (html / rel).mkdir(parents=True, exist_ok=True)
             (html / rel / "index.html").write_text("<p>page</p>", "utf-8")
         (html / "project" / "changelog").mkdir()
         (html / "project" / "changelog" / "index.html").write_text("x", "utf-8")
+        (html / ".buildinfo").write_text("x", "utf-8")
+
+    def check(root: Path, out: Path, extra: object = None) -> list[str]:
+        seen.append(os.environ.get(docs.DEVELOPMENT_VARIABLE))
+        seen.append(docs.development_version("0.1.0"))
+        fake_pages(out / "html")
         return ["a problem of the check"]
 
+    def build_release(
+        release: docs.Release, out: Path
+    ) -> tuple[Path | None, Path | None, list[str]]:
+        seen.append(release.version)
+        if release is OLDER:
+            return None, None, ["release 0.0.9: a problem of its build"]
+        html = out / "releases" / release.version / "html"
+        fake_pages(html)
+        return html, ROOT, []
+
     monkeypatch.setattr(docs, "check", check)
-    result = docs.publish(ROOT, tmp_path / "out")
-    assert seen == ["1", True]
+    result = docs.publish(ROOT, tmp_path / "out", None, RELEASES, build_release)
+    assert seen == ["1", True, "0.1.0", "0.0.9"]
     assert docs.DEVELOPMENT_VARIABLE not in os.environ
     assert docs.development_version("0.1.0") is False
     assert result.path == tmp_path / "out" / "site"
     assert (result.path / "dev" / "spec" / "index.html").is_file()
-    for name, text in docs.root_files(ROOT).items():
+    assert (result.path / "0.1" / "spec" / "index.html").is_file()
+    assert not (result.path / "0.1" / ".buildinfo").exists()
+    assert not (result.path / "dev" / ".buildinfo").exists()
+    assert not (result.path / "0.0").exists()
+    for name, text in docs.root_files(ROOT, RELEASES).items():
         assert (result.path / name).read_text(encoding="utf-8") == text
-    # The check's problems are kept; the old URLs of pages this fake build
-    # lacks are problems too.
-    assert result.problems[0] == "a problem of the check"
-    assert any("leads to /neolith/dev/adr/0" in p for p in result.problems)
+    # The problems of the check and of each release's build are kept; the old
+    # URLs of pages the fake newest release lacks are problems too, and so is
+    # the link of versions.json to the release that failed.
+    assert result.problems[:2] == [
+        "a problem of the check",
+        "release 0.0.9: a problem of its build",
+    ]
+    assert any("leads to /neolith/0.1/adr/0" in p for p in result.problems)
+    assert "versions.json: /neolith/0.0/, no page" in result.problems
+
+
+def test_publishing_asks_pypi_for_the_releases_unless_given_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[str] = []
+
+    def fetch_releases(project: str) -> tuple[list[docs.Release], list[str]]:
+        asked.append(project)
+        return [], ["PyPI: no final release of django-neolith to publish"]
+
+    monkeypatch.setattr(docs, "check", lambda root, out, extra=None: [])
+    monkeypatch.setattr(docs, "fetch_releases", fetch_releases)
+    result = docs.publish(ROOT, tmp_path / "out")
+    assert asked == ["django-neolith"]
+    # With no release, no root file is written, and publishing fails.
+    assert result.problems == ["PyPI: no final release of django-neolith to publish"]
+    assert not any((result.path / name).exists() for name in docs.ROOT_FILES)
+    with pytest.raises(docs.DocsError, match="no release to publish"):
+        docs.root_files(ROOT, [])
 
 
 def test_publishing_restores_the_variable_it_set(
@@ -2077,6 +2180,598 @@ def test_publishing_restores_the_variable_it_set(
     with pytest.raises(RuntimeError):
         docs.publish(ROOT, tmp_path / "out")
     assert os.environ[docs.DEVELOPMENT_VARIABLE] == "0"
+
+
+#: PyPI's address for a file, without its name.
+_URL = "https://files.pythonhosted.org/packages/ab/cd/" + "e" * 60
+
+
+def _sdist(version: str, **changes: object) -> dict[str, object]:
+    """PyPI's description of the sdist of ``version``, as its JSON API gives it."""
+    entry: dict[str, object] = {
+        "filename": f"django_neolith-{version}.tar.gz",
+        "packagetype": "sdist",
+        "url": f"{_URL}/django_neolith-{version}.tar.gz",
+        "digests": {"sha256": "a" * 64, "md5": "b" * 32},
+        "yanked": False,
+    }
+    entry.update(changes)
+    return entry
+
+
+def _wheel(version: str) -> dict[str, object]:
+    return _sdist(
+        version,
+        packagetype="bdist_wheel",
+        filename=f"django_neolith-{version}-py3-none-any.whl",
+    )
+
+
+def _index(**releases: list[dict[str, object]]) -> dict[str, object]:
+    return {"info": {"name": "django-neolith"}, "releases": releases}
+
+
+def test_the_newest_final_release_of_each_series_is_published() -> None:
+    index = _index(
+        **{
+            version: [_wheel(version), _sdist(version)]
+            for version in ("0.1.0", "0.1.2", "0.1.10", "0.2.0", "1.0.0", "0.10.1")
+        }
+    )
+    releases, problems = docs.releases_from(index, "django-neolith")
+    assert problems == []
+    assert [(r.version, r.series) for r in releases] == [
+        ("1.0.0", "1.0"),
+        ("0.10.1", "0.10"),
+        ("0.2.0", "0.2"),
+        ("0.1.10", "0.1"),
+    ]
+    assert releases[0].url.endswith("/django_neolith-1.0.0.tar.gz")
+    assert releases[0].sha256 == "a" * 64
+
+
+@pytest.mark.parametrize(
+    "version",
+    [
+        "0.1.0a4",
+        "0.1.0rc1",
+        "0.1.1.dev0",
+        "0.1.0.post1",
+        "0.1.0+local",
+        "1!0.1.0",
+        "0.1",
+        "0.1.0.0",
+        "00.1.0",
+        "0.01.0",
+        "0.1.01",
+        "v0.1.0",
+        " 0.1.0",
+        "0.1.0\n",
+        "\uff10.1.0",
+        "1\uff10.1.0",
+        "0.1.1\u0660",
+    ],
+)
+def test_a_version_that_is_not_a_final_release_is_not_published(version: str) -> None:
+    index = _index(**{"0.1.0": [_sdist("0.1.0")], version: [_sdist(version)]})
+    releases, problems = docs.releases_from(index, "django-neolith")
+    assert problems == []
+    assert [release.version for release in releases] == ["0.1.0"]
+
+
+def test_a_yanked_release_is_not_published_and_its_series_falls_back() -> None:
+    index = _index(
+        **{
+            "0.1.0": [_sdist("0.1.0")],
+            "0.1.1": [_sdist("0.1.1", yanked=True)],
+            "0.2.0": [_sdist("0.2.0", yanked=True)],
+        }
+    )
+    releases, problems = docs.releases_from(index, "django-neolith")
+    assert problems == []
+    assert [release.version for release in releases] == ["0.1.0"]
+
+
+def test_a_release_with_no_file_left_or_every_file_yanked_is_passed_over() -> None:
+    index = _index(
+        **{
+            "0.1.0": [_sdist("0.1.0")],
+            "0.1.1": [],
+            "0.1.2": [_sdist("0.1.2", yanked=True), _wheel("0.1.2") | {"yanked": True}],
+            "0.1.3": [_sdist("0.1.3", yanked=True), _sdist("0.1.3", yanked=True)],
+        }
+    )
+    releases, problems = docs.releases_from(index, "django-neolith")
+    assert problems == []
+    assert [release.version for release in releases] == ["0.1.0"]
+
+
+def test_a_release_older_than_the_one_chosen_is_not_read() -> None:
+    index = _index(
+        **{
+            "0.1.0": [_sdist("0.1.0", filename="x"), _sdist("0.1.0")],
+            "0.1.1": [_sdist("0.1.1", url="https://example.org/")],
+            "0.1.2": [_wheel("0.1.2"), _sdist("0.1.2")],
+        }
+    )
+    releases, problems = docs.releases_from(index, "django-neolith")
+    assert problems == []
+    assert [release.version for release in releases] == ["0.1.2"]
+
+
+@pytest.mark.parametrize(
+    ("files", "problem"),
+    [
+        ([_wheel("0.1.1")], "0 sdists"),
+        ([_sdist("0.1.1"), _sdist("0.1.1")], "2 sdists"),
+        ([_sdist("0.1.1"), _sdist("0.1.1", yanked=True)], "2 sdists"),
+        ([_sdist("0.1.1", yanked=True), _wheel("0.1.1")], "sdist is yanked"),
+        ([_sdist("0.1.1", yanked=None)], "has no yanked flag"),
+        ([_sdist("0.1.1", yanked="no")], "has no yanked flag"),
+        ([_sdist("0.1.1", filename="other-0.1.1.tar.gz")], "named 'other-0.1.1"),
+        ([_sdist("0.1.1", filename="django_neolith-0.1.1.zip")], "named"),
+        ([_sdist("0.1.1", url=None)], "at '', not at PyPI's address"),
+        ([_sdist("0.1.1", url=_URL.replace("https", "http") + "/x")], "not at PyPI"),
+        ([_sdist("0.1.1", url="https://example.org/x.tar.gz")], "not at PyPI"),
+        (
+            # A sound path on another host: only the host is wrong.
+            [
+                _sdist(
+                    "0.1.1",
+                    url="https://example.org/packages/ab/cd/"
+                    + "e" * 60
+                    + "/django_neolith-0.1.1.tar.gz",
+                )
+            ],
+            "not at PyPI",
+        ),
+        ([_sdist("0.1.1", url=_URL + "/django_neolith-0.1.0.tar.gz")], "not at PyPI"),
+        ([_sdist("0.1.1", url=_URL + "/../django_neolith-0.1.1.tar.gz")], "not at"),
+        ([_sdist("0.1.1", url=_URL + "/django_neolith-0.1.1.tar.gz\n")], "not at"),
+        ([_sdist("0.1.1", url=_URL + "/django_neolith-0.1.1.tar.gz?x")], "not at"),
+        (
+            [_sdist("0.1.1", url=_URL[:-1] + "/django_neolith-0.1.1.tar.gz")],
+            "not at PyPI",
+        ),
+        ([_sdist("0.1.1", digests={"md5": "b" * 32})], "has no sha256"),
+        ([_sdist("0.1.1", digests={"sha256": "A" * 64})], "has no sha256"),
+        ([_sdist("0.1.1", digests={"sha256": "a" * 63})], "has no sha256"),
+        ([_sdist("0.1.1", digests="a" * 64)], "has no sha256"),
+    ],
+)
+def test_the_chosen_release_without_one_sound_sdist_is_a_problem(
+    files: list[dict[str, object]], problem: str
+) -> None:
+    index = _index(
+        **{"0.1.0": [_sdist("0.1.0")], "0.1.1": files, "0.2.0": [_sdist("0.2.0")]}
+    )
+    releases, problems = docs.releases_from(index, "django-neolith")
+    assert len(problems) == 1, problems
+    assert problems[0].startswith("PyPI: django-neolith 0.1.1: ")
+    assert problem in problems[0]
+    # No older release stands in for it, other series are still found, and
+    # the problem fails publishing.
+    assert [release.version for release in releases] == ["0.2.0"]
+
+
+@pytest.mark.parametrize(
+    "index",
+    [None, [], {}, {"releases": []}, {"releases": {}}, _index(**{"0.1.0a4": []})],
+)
+def test_no_final_release_to_publish_is_a_problem(index: object) -> None:
+    releases, problems = docs.releases_from(index, "django-neolith")
+    assert releases == []
+    assert len(problems) == 1
+    assert problems[0].startswith("PyPI: no ")
+
+
+def test_pypi_names_the_sdist_as_pep_625_does() -> None:
+    name = "my_pkg_name-1.0.0.tar.gz"
+    index = _index(**{"1.0.0": [_sdist("1.0.0", filename=name, url=f"{_URL}/{name}")]})
+    releases, problems = docs.releases_from(index, "My.Pkg-_Name")
+    assert problems == []
+    assert [release.version for release in releases] == ["1.0.0"]
+
+
+def test_an_unreadable_pypi_answer_is_a_problem(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuse(url: str) -> bytes:
+        raise OSError("no network")
+
+    monkeypatch.setattr(docs, "_download", refuse)
+    assert docs.fetch_releases("django-neolith") == (
+        [],
+        ["PyPI: cannot read https://pypi.org/pypi/django-neolith/json: no network"],
+    )
+    monkeypatch.setattr(docs, "_download", lambda url: b"<html>")
+    releases, problems = docs.fetch_releases("django-neolith")
+    assert releases == []
+    assert problems[0].startswith("PyPI: cannot read https://pypi.org/pypi/")
+    index = json.dumps(_index(**{"0.1.0": [_sdist("0.1.0")]})).encode()
+    monkeypatch.setattr(docs, "_download", lambda url: index)
+    releases, problems = docs.fetch_releases("django-neolith")
+    assert (problems, [r.version for r in releases]) == ([], ["0.1.0"])
+
+
+def test_the_project_on_pypi_is_the_one_pyproject_names() -> None:
+    assert docs.project_name(ROOT) == "django-neolith"
+
+
+_RELEASED_HOME = (
+    '<html><head><meta name="viewport" content="width=device-width"></head>'
+    f"<body><main><h1>Neolith</h1></main><footer>{docs.FOOTER}</footer></body></html>"
+)
+_DEVELOPMENT_HOME = (
+    '<html><head><meta name="robots" content="noindex, nofollow"></head><body>'
+    f'<div class="bd-header-announcement">{docs.BANNER}</div><main><h1>N</h1>'
+    "</main></body></html>"
+)
+
+
+def _sdist_bytes(top: str, files: dict[str, str]) -> bytes:
+    import io
+    import tarfile
+
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        for name, text in files.items():
+            info = tarfile.TarInfo(f"{top}/{name}" if top else name)
+            if text.startswith("@"):  # a symbolic link to the rest
+                info.type, info.linkname = tarfile.SYMTYPE, text[1:]
+                archive.addfile(info)
+                continue
+            data = text.encode()
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+def _release_of(data: bytes, version: str = "0.1.0") -> docs.Release:
+    import hashlib
+
+    url = f"https://files.pythonhosted.org/packages/ab/django_neolith-{version}.tar.gz"
+    return docs.Release(version, url, hashlib.sha256(data).hexdigest())
+
+
+def _fake_steps(
+    monkeypatch: pytest.MonkeyPatch, home_page: str, fail: str = ""
+) -> list[tuple[list[str], Path, dict[str, str]]]:
+    calls: list[tuple[list[str], Path, dict[str, str]]] = []
+
+    def step(args: list[str], cwd: Path, env: dict[str, str]) -> list[str]:
+        calls.append((list(args), cwd, dict(env)))
+        if fail and fail in args:
+            return ["pip install exited 1", "ERROR: no matching distribution"]
+        if args[1:] == ["scripts/docs.py", "check"]:
+            html = cwd / "build" / "docs" / "html"
+            html.mkdir(parents=True)
+            (html / "index.html").write_text(home_page, encoding="utf-8")
+        return []
+
+    monkeypatch.setattr(docs, "_step", step)
+    return calls
+
+
+def test_a_release_is_built_from_its_sdist_with_its_own_script_as_a_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = _sdist_bytes("django_neolith-0.1.0", {"scripts/docs.py": "", "a.md": "x"})
+    release = _release_of(data)
+    monkeypatch.setattr(
+        docs, "_download", lambda url: data if url == release.url else b""
+    )
+    monkeypatch.setenv(docs.DEVELOPMENT_VARIABLE, "1")
+    leaks = {
+        "PYTHONPATH": str(ROOT / "src"),
+        "PYTHONHOME": "/x",
+        "PYTHONSTARTUP": "/x.py",
+        "GIT_DIR": str(ROOT / ".git"),
+        "GIT_WORK_TREE": str(ROOT),
+        "DJANGO_SETTINGS_MODULE": "x",
+        "NEOLITH_ANYTHING": "1",
+        "VIRTUAL_ENV": "/x",
+    }
+    kept = {"PIP_INDEX_URL": "https://pypi.org/simple", "HTTPS_PROXY": "http://p"}
+    for key, value in (leaks | kept).items():
+        monkeypatch.setenv(key, value)
+    calls = _fake_steps(monkeypatch, _RELEASED_HOME)
+    # A directory left by an earlier run is replaced.
+    stale = tmp_path / "releases" / "0.1.0" / "stale"
+    stale.mkdir(parents=True)
+    html, source, problems = docs.release_build(release, tmp_path)
+    home = tmp_path / "releases" / "0.1.0"
+    assert problems == []
+    assert source == home / "django_neolith-0.1.0"
+    assert html == source / "build" / "docs" / "html"
+    assert (source / "a.md").read_text(encoding="utf-8") == "x"
+    assert not stale.exists()
+    python = str(home / "venv" / "bin" / "python")
+    django = importlib.metadata.version("Django")
+    assert [args for args, _, _ in calls] == [
+        [sys.executable, "-m", "venv", str(home / "venv")],
+        [
+            python,
+            "-m",
+            "pip",
+            "install",
+            "--quiet",
+            ".",
+            "--group",
+            "docs",
+            f"Django=={django}",
+        ],
+        [python, "scripts/docs.py", "check"],
+    ]
+    for _, cwd, env in calls:
+        assert cwd == source
+        assert docs.DEVELOPMENT_VARIABLE not in env
+        assert not leaks.keys() & env.keys()
+        assert kept.items() <= env.items()
+        assert env["PATH"] == os.environ["PATH"]
+        assert env["GIT_CEILING_DIRECTORIES"] == str(home)
+    assert os.environ[docs.DEVELOPMENT_VARIABLE] == "1"
+
+
+def test_a_release_whose_home_page_is_a_development_build_is_a_problem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = _sdist_bytes("django_neolith-0.1.0", {"scripts/docs.py": ""})
+    monkeypatch.setattr(docs, "_download", lambda url: data)
+    _fake_steps(monkeypatch, _DEVELOPMENT_HOME)
+    html, _, problems = docs.release_build(_release_of(data), tmp_path)
+    assert html is None
+    assert problems == ["release 0.1.0: its home page is a development build"]
+    for marker in (
+        '<meta name="robots" content="noindex, nofollow">',
+        f'<div class="bd-header-announcement">{docs.BANNER}</div>',
+    ):
+        one = _RELEASED_HOME.replace("<main>", marker + "<main>")
+        _fake_steps(monkeypatch, one)
+        html, _, problems = docs.release_build(_release_of(data), tmp_path)
+        assert problems == ["release 0.1.0: its home page is a development build"]
+
+
+@pytest.mark.parametrize(
+    ("top", "files", "sha", "problem"),
+    [
+        (
+            "django_neolith-0.1.0",
+            {"scripts/docs.py": ""},
+            "0" * 64,
+            "the sdist's sha256 is not the one PyPI states",
+        ),
+        (
+            "django_neolith-0.1.0",
+            {"other.md": ""},
+            None,
+            "the sdist has no scripts/docs.py",
+        ),
+        (
+            "",
+            {"django_neolith-0.1.0/scripts/docs.py": "", "elsewhere.py": ""},
+            None,
+            "the sdist holds elsewhere.py, not a file under django_neolith-0.1.0/",
+        ),
+        (
+            "django_neolith-0.1.0",
+            {"scripts/docs.py": "", "../escape.py": ""},
+            None,
+            "the sdist holds django_neolith-0.1.0/../escape.py, not a file under",
+        ),
+        (
+            "django_neolith-0.1.0",
+            {"scripts/docs.py": "", "link": "@scripts/docs.py"},
+            None,
+            "the sdist holds django_neolith-0.1.0/link, not a file under",
+        ),
+    ],
+)
+def test_a_release_whose_sdist_is_not_sound_is_a_problem(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    top: str,
+    files: dict[str, str],
+    sha: str | None,
+    problem: str,
+) -> None:
+    data = _sdist_bytes(top, files)
+    release = _release_of(data)
+    if sha is not None:
+        release = docs.Release(release.version, release.url, sha)
+    monkeypatch.setattr(docs, "_download", lambda url: data)
+    calls = _fake_steps(monkeypatch, _RELEASED_HOME)
+    html, _, problems = docs.release_build(release, tmp_path)
+    assert html is None
+    assert len(problems) == 1, problems
+    assert problems[0].startswith(f"release 0.1.0: {problem}")
+    assert calls == []
+    assert not (tmp_path / "escape.py").exists()
+
+
+def test_a_release_whose_build_step_fails_reports_its_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = _sdist_bytes("django_neolith-0.1.0", {"scripts/docs.py": ""})
+    monkeypatch.setattr(docs, "_download", lambda url: data)
+    calls = _fake_steps(monkeypatch, _RELEASED_HOME, fail="pip")
+    html, _, problems = docs.release_build(_release_of(data), tmp_path)
+    assert html is None
+    assert problems == [
+        "release 0.1.0: pip install exited 1",
+        "release 0.1.0: ERROR: no matching distribution",
+    ]
+    assert len(calls) == 2  # the check does not run
+
+
+def test_a_release_that_cannot_be_downloaded_is_a_problem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(url: str) -> bytes:
+        raise OSError("no network")
+
+    monkeypatch.setattr(docs, "_download", refuse)
+    html, source, problems = docs.release_build(RELEASE, tmp_path)
+    assert (html, source) == (None, None)
+    assert problems == [f"release 0.1.0: cannot download {RELEASE.url}: no network"]
+
+
+def test_a_step_reports_its_status_and_the_end_of_its_output(tmp_path: Path) -> None:
+    code = "import sys; print('\\n'.join(map(str, range(60)))); sys.exit(3)"
+    said = docs._step([sys.executable, "-c", code], tmp_path, dict(os.environ))
+    assert said[0] == f"-c {code} exited 3"
+    assert said[1:] == [str(n) for n in range(20, 60)]
+    assert docs._step([sys.executable, "-c", "pass"], tmp_path, {}) == []
+    missing = docs._step([str(tmp_path / "missing")], tmp_path, {})
+    assert missing[0].startswith(f"cannot run {tmp_path / 'missing'}: ")
+
+
+def test_a_step_runs_with_the_environment_it_is_given(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The child sees what was passed, not what this process has.
+    monkeypatch.delenv("ONLY_PASSED", raising=False)
+    monkeypatch.setenv("ONLY_INHERITED", "leak")
+    code = (
+        "import os, sys; print(os.environ.get('ONLY_PASSED'), "
+        "os.environ.get('ONLY_INHERITED'), os.getcwd()); sys.exit(1)"
+    )
+    said = docs._step([sys.executable, "-c", code], tmp_path, {"ONLY_PASSED": "yes"})
+    assert said[1:] == [f"yes None {tmp_path.resolve()}"]
+
+
+def _pages(source: Path, target: Path, left_out: Sequence[str] = ()) -> None:
+    """An empty page for each staged page of ``source``, but ``left_out``'s."""
+    for page in source.rglob("*.md"):
+        rel = page.relative_to(source).with_suffix("").as_posix()
+        rel = rel.removesuffix("index").rstrip("/")
+        if rel not in left_out:
+            (target / rel).mkdir(parents=True, exist_ok=True)
+            (target / rel / "index.html").write_text("<p>page</p>", encoding="utf-8")
+
+
+def test_publish_checks_the_root_files_against_the_newest_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The newest release lacks a record and the concepts page that main has:
+    # the old URLs are those of its documents, and llms.txt lists only what it
+    # has, so neither is a problem.
+    newest = sorted((ROOT / "docs" / "adr").glob("[0-9]*.md"))[-1].stem
+    release_source = tmp_path / "release"
+    (release_source / "spec").mkdir(parents=True)
+    shutil.copytree(ROOT / "docs" / "adr", release_source / "docs" / "adr")
+    (release_source / "docs" / "adr" / f"{newest}.md").unlink()
+    left_out = (f"adr/{newest}", "concepts")
+    out = tmp_path / "out"
+
+    def check(root: Path, out: Path, extra: object = None) -> list[str]:
+        assert "PIP_CONSTRAINT" not in os.environ
+        _pages(docs.stage(root, out).path, out / "html")
+        (out / "html" / ".buildinfo").write_text("x", encoding="utf-8")
+        return []
+
+    def build(release: docs.Release, where: Path) -> tuple[Path, Path, list[str]]:
+        assert where == out.resolve()
+        html = where / f"html-{release.version}"
+        shutil.copytree(where / "html", html)
+        for rel in left_out:
+            shutil.rmtree(html / rel)
+        return html, release_source, []
+
+    monkeypatch.delenv("PIP_CONSTRAINT", raising=False)
+    monkeypatch.setattr(docs, "check", check)
+    result = docs.publish(ROOT, out, None, list(RELEASES), build)
+    assert result.problems == []
+    assert not list(result.path.rglob(".buildinfo"))
+    text = (result.path / "llms.txt").read_text(encoding="utf-8")
+    assert "/0.1/concepts/)" not in text
+    assert "/0.1/reference/)" in text
+    assert sorted(path.name for path in result.path.iterdir() if path.is_dir()) == [
+        "0.0",
+        "0.1",
+        "dev",
+    ]
+
+
+def test_llms_txt_lists_only_the_pages_the_newest_release_has(tmp_path: Path) -> None:
+    (tmp_path / "concepts").mkdir()
+    (tmp_path / "spec").mkdir()  # a directory with no page
+    for page in (tmp_path / "index.html", tmp_path / "concepts" / "index.html"):
+        page.write_text("<p>x</p>", encoding="utf-8")
+    links = re.findall(r"\]\(([^)]+)\)", docs.llms_file(RELEASE, tmp_path))
+    assert links == [f"{docs.SITE_URL}0.1/", f"{docs.SITE_URL}0.1/concepts/"]
+    assert len(re.findall(r"\]\(", docs.llms_file(RELEASE))) == len(docs._LLMS_PAGES)
+    assert "## Optional" not in docs.llms_file(RELEASE, tmp_path)
+
+
+def test_a_constraints_file_is_the_series_own(tmp_path: Path) -> None:
+    constraints = tmp_path / docs.CONSTRAINTS
+    constraints.mkdir(parents=True)
+    (constraints / "0.1.txt").write_text("sphinx<9\n", encoding="utf-8")
+    assert docs.constraints_file(tmp_path, RELEASE) == (constraints / "0.1.txt")
+    assert docs.constraints_file(tmp_path, OLDER) is None
+
+
+def test_a_release_build_gives_its_constraints_to_the_install_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = _sdist_bytes("django_neolith-0.1.0", {"scripts/docs.py": ""})
+    monkeypatch.setattr(docs, "_download", lambda url: data)
+    monkeypatch.delenv("PIP_CONSTRAINT", raising=False)
+    constraints = tmp_path / "0.1.txt"
+    calls = _fake_steps(monkeypatch, _RELEASED_HOME)
+    _, _, problems = docs.release_build(_release_of(data), tmp_path, constraints)
+    assert problems == []
+    assert [
+        (args[1:3] == ["-m", "pip"], "PIP_CONSTRAINT" in env) for args, _, env in calls
+    ] == [
+        (False, False),
+        (True, True),
+        (False, False),
+    ]
+    assert calls[1][2]["PIP_CONSTRAINT"] == str(constraints)
+    calls.clear()
+    # None given: nothing is inherited either.
+    monkeypatch.setenv("PIP_CONSTRAINT", "/inherited.txt")
+    docs.release_build(_release_of(data), tmp_path)
+    assert all("PIP_CONSTRAINT" not in env for _, _, env in calls)
+    calls.clear()
+    monkeypatch.chdir(tmp_path)
+    docs.release_build(_release_of(data), tmp_path, Path("0.1.txt"))
+    assert calls[1][2]["PIP_CONSTRAINT"] == str(tmp_path / "0.1.txt")
+
+
+def test_publish_gives_each_series_its_own_constraints_and_main_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A copy of the repository is the root, so that the constraints are read
+    # from it and not from this checkout.
+    root = tmp_path / "root"
+    shutil.copytree(
+        ROOT, root, ignore=shutil.ignore_patterns(".git", "build", ".venv", "*.pyc")
+    )
+    constraints = root / docs.CONSTRAINTS
+    constraints.mkdir(parents=True)
+    (constraints / "0.1.txt").write_text("sphinx<9\n", encoding="utf-8")
+    monkeypatch.delenv("PIP_CONSTRAINT", raising=False)
+    seen: dict[str, Path | None] = {}
+
+    def build(
+        release: docs.Release, out: Path, given: Path | None = None
+    ) -> tuple[None, None, list[str]]:
+        seen[release.version] = given
+        return None, None, []
+
+    def check(root: Path, out: Path, extra: object = None) -> list[str]:
+        assert "PIP_CONSTRAINT" not in os.environ
+        (out / "html").mkdir(exist_ok=True)
+        return []
+
+    monkeypatch.setattr(docs, "release_build", build)
+    monkeypatch.setattr(docs, "check", check)
+    docs.publish(root, tmp_path / "out", None, list(RELEASES))
+    assert seen == {"0.1.0": (constraints / "0.1.txt").resolve(), "0.0.9": None}
+    assert "PIP_CONSTRAINT" not in os.environ
 
 
 def test_a_development_version_is_a_dev_one_or_one_publishing_asks_for(
@@ -2275,12 +2970,22 @@ def test_one_check_reports_every_problem_of_every_step(tmp_path: Path) -> None:
 
 
 @_needs_sphinx
-def test_the_published_site_is_a_checked_development_build(tmp_path: Path) -> None:
-    assert _run(f"docs.publish(docs.ROOT, Path({str(tmp_path)!r})).problems") == []
+def test_the_published_site_is_a_checked_development_build_and_a_release(
+    tmp_path: Path,
+) -> None:
+    # It downloads the 0.1.0 sdist from PyPI and builds it as a release.
+    release = f"docs.Release{(RELEASE.version, RELEASE.url, RELEASE.sha256)!r}"
+    call = f"docs.publish(docs.ROOT, Path({str(tmp_path)!r}), None, [{release}])"
+    assert _run(call + ".problems") == []
     site = tmp_path / "site"
     home = (site / "dev" / "index.html").read_text(encoding="utf-8")
     assert '<meta name="robots" content="noindex, nofollow">' in home
     assert docs.BANNER in home
     assert not (site / "dev" / ".buildinfo").exists()
-    for name, text in docs.root_files(ROOT).items():
+    released = (site / "0.1" / "index.html").read_text(encoding="utf-8")
+    assert "noindex" not in released
+    assert docs.BANNER not in released
+    assert "0.1.0" in released
+    assert not (site / "0.1" / ".buildinfo").exists()
+    for name, text in docs.root_files(ROOT, [RELEASE]).items():
         assert (site / name).read_text(encoding="utf-8") == text
