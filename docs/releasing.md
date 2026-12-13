@@ -443,11 +443,12 @@ If a job fails before *Publish to PyPI* runs, nothing was published. See [sectio
   done
   ```
   Expected: `pypi: v<VERSION>`, the supported Python versions and the supported Django versions. Until a final release exists, the version badge shows the newest pre-release.
-- [ ] The documentation site at https://docs.stack314.com/neolith/ shows the release. It is built outside this repository, from a copy of its documents, so it changes only when that copy is refreshed.
+- [ ] The documentation site at https://docs.stack314.com/neolith/ shows a final release. Each build of `main` publishes the newest final release of each series `X.Y` from its sdist on PyPI (`scripts/docs.py publish`), so the build that ran when the release pull request merged ran before the upload. Pre-releases are not published.
   ```
-  curl -sL https://docs.stack314.com/neolith/project/changelog/ | grep -cF "[${VERSION}]"
+  curl -sL https://docs.stack314.com/neolith/versions.json | grep -cF "\"version\": \"${VERSION}\""
+  curl -sL https://docs.stack314.com/neolith/latest/project/changelog/ | grep -cF "[${VERSION}]"
   ```
-  Expected: a count of at least 1. If it is 0, ask for the site to be refreshed where it is built.
+  Expected, for a final release: a count of at least 1 from each. If either is 0, ask for the site to be built again from `main` where it is built.
 
 ## 7. The landing page
 

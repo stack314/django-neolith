@@ -67,11 +67,15 @@ configuration is ``wrangler.json``: it checks a development build, whatever
 ``__version__`` says, since ``main`` carries a release's version (so a page
 of ``main`` may show the command that installs that release), and
 assembles the directory the Worker serves at ``BASE_PATH``. The HTML goes
-under ``dev/``, and the files of ``root_files`` at the top: ``_redirects``
-(the URL contract of ``REDIRECTS``), ``versions.json``, ``llms.txt`` and
-``404.html``. It then checks them: each file is there, each redirect line is
-valid, each URL of ``old_urls`` and each rule's source leads to a page, each
-link of ``llms.txt``, ``versions.json`` and ``404.html`` leads to a page, and
+under ``dev/``. Each release series ``X.Y`` goes under ``X.Y/``, built from
+the sdist on PyPI of its newest final release (``releases_from`` says which),
+whose sha256 must match PyPI's, with that release's own ``scripts/docs.py``
+and ``docs`` group, as a release build. The newest is ``latest``. The files of
+``root_files`` go at the top: ``_redirects`` (the URL contract of
+``REDIRECTS``), ``versions.json``, ``llms.txt`` and ``404.html``. It then
+checks them: each file is there, each redirect line is valid, each URL of
+``old_urls`` and each rule's source leads to a page, each link of
+``llms.txt``, ``versions.json`` and ``404.html`` leads to a page, and
 ``404.html`` and ``llms.txt`` meet the rules of pages the site writes.
 """
 
@@ -81,6 +85,7 @@ import argparse
 import contextlib
 import functools
 import hashlib
+import importlib.metadata
 import inspect
 import io
 import json
@@ -91,6 +96,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tomllib
 import urllib.parse
 import urllib.request
@@ -169,18 +175,18 @@ DEV = "dev"
 DEVELOPMENT_VARIABLE = "NEOLITH_DOCS_DEVELOPMENT"
 #: The URL contract's redirects, in order: source, destination, status. A
 #: rule fires whether or not a file matches, the first match wins, and static
-#: rules come before splats. Until the first release, ``/neolith/`` and
-#: ``latest`` lead to ``dev`` with a 302. The pages of the site this one
-#: replaces move with a 301 to ``latest``, so they reach a release once there
-#: is one; record 0011's old name among them. Each static source ending in a
-#: slash has its twin without the slash just before it, with the same
-#: destination and code: the old site answers both forms, and no file answers
-#: these paths, so the Worker adds no slash first.
+#: rules come before splats. ``/neolith/`` and ``latest`` lead to the newest
+#: release series, ``{latest}``, with a 302, since they move at each release.
+#: The pages of the site this one replaces move with a 301 to ``latest``;
+#: record 0011's old name among them. Each static source ending in a slash has
+#: its twin without the slash just before it, with the same destination and
+#: code: the old site answers both forms, and no file answers these paths, so
+#: the Worker adds no slash first.
 REDIRECTS: tuple[tuple[str, str, int], ...] = (
-    ("/neolith", "/neolith/dev/", 302),
-    ("/neolith/", "/neolith/dev/", 302),
-    ("/neolith/latest", "/neolith/dev/", 302),
-    ("/neolith/latest/", "/neolith/dev/", 302),
+    ("/neolith", "/neolith/{latest}/", 302),
+    ("/neolith/", "/neolith/{latest}/", 302),
+    ("/neolith/latest", "/neolith/{latest}/", 302),
+    ("/neolith/latest/", "/neolith/{latest}/", 302),
     (
         "/neolith/decisions/0011-django-ninja-for-contract-endpoints",
         "/neolith/latest/adr/0011-the-host-serves-contract-endpoints-itself/",
@@ -211,7 +217,7 @@ REDIRECTS: tuple[tuple[str, str, int], ...] = (
     ("/neolith/tutorial/", "/neolith/latest/", 301),
     ("/neolith/how-to", "/neolith/latest/", 301),
     ("/neolith/how-to/", "/neolith/latest/", 301),
-    ("/neolith/latest/*", "/neolith/dev/:splat", 302),
+    ("/neolith/latest/*", "/neolith/{latest}/:splat", 302),
     ("/neolith/decisions/*", "/neolith/latest/adr/:splat", 301),
     ("/neolith/spec/*", "/neolith/latest/spec/:splat", 301),
     ("/neolith/project/*", "/neolith/latest/project/:splat", 301),
@@ -1704,7 +1710,242 @@ class Redirect:
     line: int
 
 
-def redirects_file(root: Path) -> str:
+#: The final releases the site publishes: ``X.Y.Z`` in ASCII digits, without
+#: leading zeros. A pre-release, a ``.dev``, ``.post`` or local version, and an
+#: epoch are not published.
+_FINAL = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+#: Where PyPI describes a project, and where it keeps the files.
+PYPI_JSON = "https://pypi.org/pypi/{project}/json"
+PYPI_FILES = "https://files.pythonhosted.org/"
+
+
+@dataclass(frozen=True)
+class Release:
+    """A final release whose documentation the site publishes.
+
+    Attributes:
+        version: The release, ``X.Y.Z``.
+        url: Its sdist on PyPI.
+        sha256: The sdist's digest, as PyPI states it.
+    """
+
+    version: str
+    url: str
+    sha256: str
+
+    @property
+    def series(self) -> str:
+        """``X.Y``: the path under ``BASE_PATH`` its documentation is served at."""
+        return self.version.rpartition(".")[0]
+
+
+def project_name(root: Path) -> str:
+    """The distribution's name, from ``project.name``."""
+    with (root / "pyproject.toml").open("rb") as file:
+        name = tomllib.load(file)["project"]["name"]
+    if not isinstance(name, str):
+        raise DocsError("pyproject.toml: project.name is not a string")
+    return name
+
+
+def releases_from(index: object, project: str) -> tuple[list[Release], list[str]]:
+    """The releases to publish, from PyPI's JSON description of ``project``.
+
+    For each series ``X.Y``, the newest final release whose sdist is not
+    yanked, newest series first. A final release must have exactly one sdist,
+    named as PEP 625 names it, on PyPI's file host over https, with a sha256.
+
+    Returns:
+        The releases, and one line per problem, among them none to publish.
+    """
+    problems: list[str] = []
+    stem = re.sub(r"[-_.]+", "_", project).lower()
+    found = index.get("releases") if isinstance(index, dict) else None
+    if not isinstance(found, dict):
+        return [], [f"PyPI: no releases in the description of {project}"]
+    newest: dict[tuple[int, int], tuple[int, Release]] = {}
+    for version, files in found.items():
+        matched = _FINAL.fullmatch(str(version))
+        if matched is None:
+            continue
+        sdists = [
+            entry
+            for entry in (files if isinstance(files, list) else [])
+            if isinstance(entry, dict) and entry.get("packagetype") == "sdist"
+        ]
+        if len(sdists) != 1:
+            problems.append(f"PyPI: {project} {version} has {len(sdists)} sdists")
+            continue
+        sdist = sdists[0]
+        yanked = sdist.get("yanked")
+        if yanked is True:
+            continue
+        url = sdist.get("url")
+        url = url if isinstance(url, str) else ""
+        digests = sdist.get("digests")
+        digest = digests.get("sha256") if isinstance(digests, dict) else None
+        digest = digest if isinstance(digest, str) else ""
+        said = []
+        if yanked is not False:
+            said.append("not marked yanked or not")
+        if sdist.get("filename") != f"{stem}-{version}.tar.gz":
+            said.append(f"named {sdist.get('filename')!r}")
+        if not url.startswith(PYPI_FILES):
+            said.append(f"at {url!r}, not under {PYPI_FILES}")
+        if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            said.append("without a sha256")
+        if said:
+            problems.append(
+                f"PyPI: the sdist of {project} {version} is " + ", ".join(said)
+            )
+            continue
+        major, minor, patch = (int(part) for part in matched.groups())
+        if (major, minor) not in newest or newest[major, minor][0] < patch:
+            newest[major, minor] = (patch, Release(str(version), url, digest))
+    releases = [newest[key][1] for key in sorted(newest, reverse=True)]
+    if not releases:
+        problems.append(f"PyPI: no final release of {project} to publish")
+    return releases, problems
+
+
+def _download(url: str) -> bytes:
+    # Some hosts refuse urllib's default User-Agent.
+    request = urllib.request.Request(url, headers={"User-Agent": "docs-build"})  # noqa: S310
+    with urllib.request.urlopen(request, timeout=60) as response:  # noqa: S310
+        data: bytes = response.read()
+    return data
+
+
+def fetch_releases(project: str) -> tuple[list[Release], list[str]]:
+    """The releases to publish, as PyPI describes ``project`` now.
+
+    Returns:
+        The releases, and one line per problem (``releases_from``'s too).
+    """
+    url = PYPI_JSON.format(project=project)
+    try:
+        index = json.loads(_download(url))
+    except (OSError, ValueError) as error:
+        return [], [f"PyPI: cannot read {url}: {error}"]
+    return releases_from(index, project)
+
+
+def _step(args: Sequence[str], cwd: Path, env: Mapping[str, str]) -> list[str]:
+    """Run one step of a release's build; its output is a problem if it fails."""
+    try:
+        done = subprocess.run(  # noqa: S603
+            list(args), cwd=cwd, env=dict(env), capture_output=True, text=True
+        )
+    except OSError as error:
+        return [f"cannot run {args[0]}: {error}"]
+    if done.returncode == 0:
+        return []
+    lines = [line for line in (done.stdout + done.stderr).splitlines() if line.strip()]
+    return [f"{' '.join(map(str, args[1:3]))} exited {done.returncode}", *lines[-40:]]
+
+
+def release_build(
+    release: Release, out: Path
+) -> tuple[Path | None, Path | None, list[str]]:
+    """Build the documentation of ``release`` from its sdist, as a release build.
+
+    The sdist is downloaded into ``out/releases/<version>/`` and its sha256
+    compared with PyPI's. It holds every file git tracks at the release's tag
+    (``scripts/sdist_check.py``). A venv there gets the release's ``docs``
+    group and the Django this interpreter has, and the release's own
+    ``scripts/docs.py check`` builds and checks its site. The build sees no
+    ``DEVELOPMENT_VARIABLE``, ``PYTHONPATH`` or git repository around it, so
+    it is a release build of the release's files alone.
+
+    Returns:
+        The HTML, the release's source tree, and one line per problem; the
+        HTML is None when any step failed, and the source when it was not
+        unpacked.
+
+    Raises:
+        DocsError: ``out`` holds a file where the release's directory goes.
+    """
+    said = f"release {release.version}"
+    home = out / "releases" / release.version
+    if home.is_symlink() or home.is_file():
+        raise DocsError(f"{home}: not a directory")
+    if home.exists():
+        shutil.rmtree(home)
+    home.mkdir(parents=True)
+    try:
+        data = _download(release.url)
+    except OSError as error:
+        return None, None, [f"{said}: cannot download {release.url}: {error}"]
+    if hashlib.sha256(data).hexdigest() != release.sha256:
+        return None, None, [f"{said}: the sdist's sha256 is not the one PyPI states"]
+    name = PurePosixPath(urllib.parse.urlsplit(release.url).path).name
+    top = name.removesuffix(".tar.gz")
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+            # Only files and directories under the one top directory.
+            outside = [
+                member.name
+                for member in archive.getmembers()
+                if PurePosixPath(member.name).parts[:1] != (top,)
+                or ".." in PurePosixPath(member.name).parts
+                or not (member.isfile() or member.isdir())
+            ]
+            if outside:
+                return (
+                    None,
+                    None,
+                    [f"{said}: the sdist holds {outside[0]}, not a file under {top}/"],
+                )
+            archive.extractall(home, filter="data")
+    except (OSError, tarfile.TarError) as error:
+        return None, None, [f"{said}: cannot unpack the sdist: {error}"]
+    source = home / top
+    if not (source / "scripts" / "docs.py").is_file():
+        return None, source, [f"{said}: the sdist has no scripts/docs.py"]
+    try:
+        django = importlib.metadata.version("Django")
+    except importlib.metadata.PackageNotFoundError:
+        return None, source, [f"{said}: Django is not installed beside this script"]
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in (DEVELOPMENT_VARIABLE, "PYTHONPATH")
+    }
+    env["GIT_CEILING_DIRECTORIES"] = str(home)
+    python = home / "venv" / "bin" / "python"
+    for args in (
+        [sys.executable, "-m", "venv", str(home / "venv")],
+        [
+            str(python),
+            "-m",
+            "pip",
+            "install",
+            "--quiet",
+            ".",
+            "--group",
+            "docs",
+            f"Django=={django}",
+        ],
+        [str(python), "scripts/docs.py", "check"],
+    ):
+        problems = _step(args, source, env)
+        if problems:
+            return None, source, [f"{said}: {line}" for line in problems]
+    html = source / "build" / "docs" / "html"
+    page = _Page()
+    try:
+        page.feed((html / "index.html").read_text(encoding="utf-8"))
+        page.close()
+    except (OSError, UnicodeDecodeError) as error:
+        return None, source, [f"{said}: its home page cannot be read: {error}"]
+    if any("noindex" in robots.lower() for robots in page.robots) or BANNER in _joined(
+        page.banner_text
+    ):
+        return None, source, [f"{said}: its home page is a development build"]
+    return html, source, []
+
+
+def redirects_file(root: Path, latest: Release) -> str:
     """The ``_redirects`` file: the rules of ``REDIRECTS``, one per line."""
     repository = repo_url(root)
     lines = [
@@ -1712,25 +1953,36 @@ def redirects_file(root: Path) -> str:
         f"# Paths are public paths, under the Worker's base path {BASE_PATH}.",
     ]
     lines += [
-        f"{source} {destination.format(repository=repository)} {code}"
+        f"{source} {destination.format(repository=repository, latest=latest.series)}"
+        f" {code}"
         for source, destination, code in REDIRECTS
     ]
     return "\n".join(lines) + "\n"
 
 
-def versions_file() -> str:
+def versions_file(releases: Sequence[Release]) -> str:
     """``versions.json``: each published version, in pydata-sphinx-theme's form.
 
-    It is the form its version switcher reads. Until the first release, it
-    lists only ``dev``.
+    It is the form its version switcher reads: ``dev``, then each release
+    series, newest first, the newest marked ``preferred`` and named latest.
     """
-    versions = [
+    versions: list[dict[str, object]] = [
         {"name": "dev (not released)", "version": DEV, "url": f"{BASE_PATH}/{DEV}/"}
     ]
+    for number, release in enumerate(releases):
+        entry: dict[str, object] = {
+            "name": release.version + (" (latest)" if number == 0 else ""),
+            "version": release.version,
+            "url": f"{BASE_PATH}/{release.series}/",
+        }
+        if number == 0:
+            entry["preferred"] = True
+        versions.append(entry)
     return json.dumps(versions, indent=2) + "\n"
 
 
-#: The pages ``llms.txt`` lists, under ``dev/``: title and what each holds.
+#: The pages ``llms.txt`` lists, under the newest release: title and what
+#: each holds.
 _LLMS_PAGES = (
     ("Docs", "", "Home", "what this version does, and where to read next"),
     ("Docs", "concepts/", "Concepts", "apps, contracts, connectors and modes"),
@@ -1752,8 +2004,8 @@ _LLMS_PAGES = (
 )
 
 
-def llms_file() -> str:
-    """``llms.txt``, in the form llmstxt.org describes: the development pages."""
+def llms_file(latest: Release) -> str:
+    """``llms.txt``, in the form llmstxt.org describes: the newest release."""
     lines = [
         "# Neolith",
         "",
@@ -1761,22 +2013,24 @@ def llms_file() -> str:
         "service without changing its code. django-neolith is the reference "
         "implementation of its specification.",
         "",
-        "Every page listed here is the development version, built from the main "
-        "branch of the repository: it is not released.",
+        f"Every page listed here documents release {latest.version}, the newest. "
+        f"The development version, built from the main branch of the repository "
+        f"and not released, is under {SITE_URL}{DEV}/.",
     ]
     section = ""
     for heading, path, title, holds in _LLMS_PAGES:
         if heading != section:
             lines += ["", f"## {heading}", ""]
             section = heading
-        lines.append(f"- [{title}]({SITE_URL}{DEV}/{path}): {holds}")
+        lines.append(f"- [{title}]({SITE_URL}{latest.series}/{path}): {holds}")
     return "\n".join(lines) + "\n"
 
 
-def not_found_file() -> str:
+def not_found_file(latest: Release) -> str:
     """``404.html``: a page that loads nothing, so it reads the same at any depth.
 
-    The Worker serves it for any path under ``BASE_PATH`` with no file.
+    The Worker serves it for any path under ``BASE_PATH`` with no file, of
+    any version, so it carries ``noindex`` but no version's banner.
     """
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -1787,12 +2041,12 @@ def not_found_file() -> str:
 <title>Page not found - Neolith</title>
 </head>
 <body>
-<div class="bd-header-announcement">{BANNER}</div>
 <main>
 <h1>Page not found</h1>
 <p>No page of the Neolith documentation is at this address. The
-<a href="{BASE_PATH}/{DEV}/">home page of the development version</a> leads to
-every part of it.</p>
+<a href="{BASE_PATH}/{latest.series}/">home page of release {latest.version}</a>,
+the newest, leads to every part of it. The
+<a href="{BASE_PATH}/{DEV}/">development version</a> is not released.</p>
 </main>
 <footer><p>{FOOTER}</p></footer>
 </body>
@@ -1800,13 +2054,19 @@ every part of it.</p>
 """
 
 
-def root_files(root: Path) -> dict[str, str]:
-    """The files at the top of the published site, by name."""
+def root_files(root: Path, releases: Sequence[Release]) -> dict[str, str]:
+    """The files at the top of the published site, by name.
+
+    Raises:
+        DocsError: ``releases`` is empty.
+    """
+    if not releases:
+        raise DocsError("no release to publish")
     return {
-        "_redirects": redirects_file(root),
-        "versions.json": versions_file(),
-        "llms.txt": llms_file(),
-        "404.html": not_found_file(),
+        "_redirects": redirects_file(root, releases[0]),
+        "versions.json": versions_file(releases),
+        "llms.txt": llms_file(releases[0]),
+        "404.html": not_found_file(releases[0]),
     }
 
 
@@ -1929,9 +2189,11 @@ def served(site: Path, path: str) -> Path | None:
 def old_urls(root: Path) -> list[str]:
     """The URLs the contract keeps: the pages of the site this one replaces.
 
-    Each record, specification and project document is among them by its old
-    name, and so is record 0011's name before it was renamed. Each is listed
-    with its slash and without it, as the old site answers both.
+    Each record, specification and project document of ``root`` is among them
+    by its old name, and so is record 0011's name before it was renamed. Each
+    is listed with its slash and without it, as the old site answers both.
+    ``publish`` passes the newest release's source tree, since ``latest``
+    serves its pages: a document added on ``main`` since has no old URL.
     """
     urls = [
         "/neolith/",
@@ -1952,19 +2214,29 @@ def old_urls(root: Path) -> list[str]:
     return [form for url in urls for form in (url.removesuffix("/"), url)]
 
 
-def root_problems(root: Path, site: Path) -> list[str]:
+#: The files ``root_files`` writes at the top of the site.
+ROOT_FILES = ("_redirects", "versions.json", "llms.txt", "404.html")
+
+
+def root_problems(root: Path, site: Path, latest: Path | None = None) -> list[str]:
     """Check the root files of a published site.
+
+    Args:
+        root: The repository root.
+        site: The published site.
+        latest: The source tree of the newest release, whose pages ``latest``
+            serves, so whose documents give ``old_urls``; by default, ``root``.
 
     Returns:
         One line per problem: a file missing, a bad redirect line, a URL of
         ``old_urls`` or a rule's source that leads to no page, a link of
         ``versions.json``, ``llms.txt`` or ``404.html`` that leads to no page,
-        and what the rules of pages the site writes refuse in ``404.html`` and
-        ``llms.txt``.
+        no ``noindex`` in ``404.html``, and what the rules of pages the site
+        writes refuse in ``404.html`` and ``llms.txt``.
     """
     problems: list[str] = []
     text: dict[str, str] = {}
-    for name in root_files(root):
+    for name in ROOT_FILES:
         try:
             text[name] = (site / name).read_text(encoding="utf-8")
         except FileNotFoundError:
@@ -1975,7 +2247,7 @@ def root_problems(root: Path, site: Path) -> list[str]:
         rules, said = redirect_rules(text["_redirects"])
         problems += said
         starts = [rule.source.removesuffix("*") for rule in rules]
-        for url in dict.fromkeys([*old_urls(root), *starts]):
+        for url in dict.fromkeys([*old_urls(latest or root), *starts]):
             try:
                 _, end = follow(rules, url)
             except DocsError as error:
@@ -2007,9 +2279,11 @@ def root_problems(root: Path, site: Path) -> list[str]:
     if "404.html" in text:
         pages: dict[str, _Page] = {}
         problems += _file_problems(
-            site / "404.html", "404.html", True, {}, pages, frozenset()
+            site / "404.html", "404.html", False, {}, pages, frozenset()
         )
         page = pages["404.html"]
+        if not any("noindex" in robots.lower() for robots in page.robots):
+            problems.append("404.html: no noindex")
         problems += _root_site_problems(root, page, "404.html")
         for href in page.hrefs:
             if not href.startswith("/"):
@@ -2034,18 +2308,33 @@ def _root_site_problems(root: Path, page: _Page, rel: str) -> list[str]:
 
 
 def publish(
-    root: Path = ROOT, out: Path = OUT, extra: Mapping[str, str] | None = None
+    root: Path = ROOT,
+    out: Path = OUT,
+    extra: Mapping[str, str] | None = None,
+    releases: Sequence[Release] | None = None,
+    build_release: Callable[
+        [Release, Path], tuple[Path | None, Path | None, list[str]]
+    ] = release_build,
 ) -> Result:
-    """Check a development build and assemble the site the Worker serves.
+    """Check a development build and the releases, and assemble the site.
 
     The build is a development build whatever ``__version__`` says: the check
     runs with ``DEVELOPMENT_VARIABLE`` set to "1", and the variable is put
-    back after it. The HTML is copied to ``out/site/dev/`` (without Sphinx's
-    ``.buildinfo``), the files of ``root_files`` are written to ``out/site/``,
-    and ``root_problems`` checks them.
+    back after it. Its HTML is copied to ``out/site/dev/`` (without Sphinx's
+    ``.buildinfo``). Each release is built with ``build_release`` and its HTML
+    copied to ``out/site/<X.Y>/`` the same way. The files of ``root_files``
+    are written to ``out/site/``, and ``root_problems`` checks them.
+
+    Args:
+        root: The repository root.
+        out: Where to build.
+        extra: Pages to stage beside the site's, for the tests.
+        releases: The releases to publish, newest first; by default, what
+            ``fetch_releases`` finds on PyPI.
+        build_release: What builds a release's HTML (``release_build``).
 
     Returns:
-        The site's directory, with the check's problems and the root files'.
+        The site's directory, with the problems of every step.
 
     Raises:
         DocsError: ``out`` is not a safe place to build.
@@ -2060,17 +2349,29 @@ def publish(
             del os.environ[DEVELOPMENT_VARIABLE]
         else:
             os.environ[DEVELOPMENT_VARIABLE] = previous
+    if releases is None:
+        releases, said = fetch_releases(project_name(root))
+        problems += said
+    built: list[tuple[Release, Path | None, Path | None]] = []
+    for release in releases:
+        html, source, said = build_release(release, out)
+        problems += said
+        built.append((release, html, source))
     site = out / "site"
     if site.exists():
         shutil.rmtree(site)
     site.mkdir()
+    ignore = shutil.ignore_patterns(".buildinfo")
     if (out / "html").is_dir():
-        shutil.copytree(
-            out / "html", site / DEV, ignore=shutil.ignore_patterns(".buildinfo")
-        )
-    for name, text in root_files(root).items():
+        shutil.copytree(out / "html", site / DEV, ignore=ignore)
+    for release, html, _ in built:
+        if html is not None:
+            shutil.copytree(html, site / release.series, ignore=ignore)
+    if not releases:
+        return Result(site, problems)
+    for name, text in root_files(root, releases).items():
         (site / name).write_text(text, encoding="utf-8")
-    problems += root_problems(root, site)
+    problems += root_problems(root, site, built[0][2])
     return Result(site, problems)
 
 
