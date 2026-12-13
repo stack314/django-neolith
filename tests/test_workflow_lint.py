@@ -165,10 +165,11 @@ def test_the_release_workflow_does_not_use_a_cache_action(
     assert len(_check(tmp_path, _job(body), name="release.yml")) == 1
 
 
+@pytest.mark.parametrize("prefix", ["./", "$/"])
 def test_a_cache_in_a_local_workflow_the_release_calls_is_refused(
-    tmp_path: Path,
+    tmp_path: Path, prefix: str
 ) -> None:
-    release = "on: push\njobs:\n  a:\n    uses: ./.github/workflows/build.yml\n"
+    release = f"on: push\njobs:\n  a:\n    uses: {prefix}.github/workflows/build.yml\n"
     build = _job(RELEASE_JOB + "      cache: pip\n")
     problems = _check(
         tmp_path, release, name="release.yml", extra={"workflows/build.yml": build}
@@ -185,13 +186,12 @@ def test_a_cache_in_a_local_workflow_the_release_calls_is_refused(
     )
 
 
-@pytest.mark.parametrize(
-    "call", ["./.github/actions/setup", "./.github/actions/setup/"]
-)
+@pytest.mark.parametrize("prefix", ["./", "$/"])
+@pytest.mark.parametrize("call", [".github/actions/setup", ".github/actions/setup/"])
 def test_a_cache_in_a_local_action_the_release_calls_is_refused(
-    tmp_path: Path, call: str
+    tmp_path: Path, call: str, prefix: str
 ) -> None:
-    release = _job(f"runs-on: {HOSTED}\nsteps:\n  - uses: {call}\n")
+    release = _job(f"runs-on: {HOSTED}\nsteps:\n  - uses: {prefix}{call}\n")
     action = f"""
         name: setup
         runs:
@@ -211,16 +211,18 @@ def test_a_cache_in_a_local_action_the_release_calls_is_refused(
     assert "action.yml" in problems[0]
 
 
-def test_a_nested_local_call_is_followed(tmp_path: Path) -> None:
-    release = "on: push\njobs:\n  a:\n    uses: ./.github/workflows/b.yml\n"
-    b = "on: push\njobs:\n  a:\n    uses: ./.github/workflows/c.yml\n"
+@pytest.mark.parametrize("prefix", ["./", "$/"])
+def test_a_nested_local_call_is_followed(tmp_path: Path, prefix: str) -> None:
+    release = f"on: push\njobs:\n  a:\n    uses: {prefix}.github/workflows/b.yml\n"
+    b = f"on: push\njobs:\n  a:\n    uses: {prefix}.github/workflows/c.yml\n"
     c = _job(RELEASE_JOB + "      cache: pip\n")
     extra = {"workflows/b.yml": b, "workflows/c.yml": c}
     assert len(_check(tmp_path, release, name="release.yml", extra=extra)) == 1
 
 
-def test_a_call_loop_ends(tmp_path: Path) -> None:
-    loop = "on: push\njobs:\n  a:\n    uses: ./.github/workflows/release.yml\n"
+@pytest.mark.parametrize("prefix", ["./", "$/"])
+def test_a_call_loop_ends(tmp_path: Path, prefix: str) -> None:
+    loop = f"on: push\njobs:\n  a:\n    uses: {prefix}.github/workflows/release.yml\n"
     assert _check(tmp_path, loop, name="release.yml") == []
 
 
@@ -315,10 +317,11 @@ def test_a_nested_local_action_is_checked(tmp_path: Path) -> None:
     assert len(_check(tmp_path, ok, extra={"actions/a/b/action.yml": action})) == 1
 
 
+@pytest.mark.parametrize("prefix", ["./", "$/"])
 def test_a_local_action_outside_the_actions_directory_is_checked(
-    tmp_path: Path,
+    tmp_path: Path, prefix: str
 ) -> None:
-    body = f"runs-on: {HOSTED}\nsteps:\n  - uses: ./tools/act\n"
+    body = f"runs-on: {HOSTED}\nsteps:\n  - uses: {prefix}tools/act\n"
     action = "runs:\n  using: composite\n  steps:\n    - uses: docker://alpine:3\n"
     (tmp_path / "tools" / "act").mkdir(parents=True)
     (tmp_path / "tools" / "act" / "action.yml").write_text(action, encoding="utf-8")
@@ -330,3 +333,142 @@ def test_a_file_that_is_not_text_is_a_problem(tmp_path: Path) -> None:
     path.parent.mkdir(parents=True)
     path.write_bytes(b"\xff\xfe\x00")
     assert len(workflow_lint.explicit_problems(path.parent)) == 1
+
+
+ALLOWED = [
+    "actions/checkout",
+    "actions/setup-python",
+    "actions/upload-artifact",
+    "actions/download-artifact",
+    "pypa/gh-action-pypi-publish",
+]
+
+
+def _calls(form: str, level: str) -> str:
+    """A release workflow whose step or job ``uses`` the given reference."""
+    if level == "job":
+        return f"on: push\njobs:\n  a:\n    uses: {form}\n"
+    return _job(f"runs-on: {HOSTED}\nsteps:\n  - uses: {form}\n")
+
+
+@pytest.mark.parametrize("level", ["step", "job"])
+@pytest.mark.parametrize("quoted", [False, True])
+@pytest.mark.parametrize(
+    "form",
+    [
+        "actions/setup-go@" + SHA[:40],
+        "actions/setup-go/sub@" + SHA[:40],
+        "astral-sh/setup-uv@" + SHA[:40],
+        "actions/cache@" + SHA[:40],
+        "owner/repo/.github/workflows/x.yml@" + SHA[:40],
+        "actions/checkout/sub@" + SHA[:40],
+        "docker://alpine@sha256:" + SHA,
+        "docker://alpine:3",
+        "./missing",
+        "$/missing",
+        "./../outside",
+        "$/../outside",
+    ],
+)
+def test_the_release_workflow_refuses_what_it_does_not_allow(
+    tmp_path: Path, form: str, quoted: bool, level: str
+) -> None:
+    text = _calls(f'"{form}"' if quoted else form, level)
+    assert _check(tmp_path, text, name="release.yml")
+
+
+@pytest.mark.parametrize("level", ["step", "job"])
+@pytest.mark.parametrize("name", ALLOWED)
+def test_the_release_workflow_allows_its_named_actions(
+    tmp_path: Path, name: str, level: str
+) -> None:
+    text = _calls(f"{name}@{SHA[:40]}", level)
+    problems = _check(tmp_path, text, name="release.yml")
+    # A job-level call to an action is not a workflow, but the lint only
+    # decides what may be named; zizmor and GitHub decide the rest.
+    assert problems == []
+
+
+@pytest.mark.parametrize("prefix", ["./", "$/"])
+@pytest.mark.parametrize("level", ["step", "job"])
+def test_the_release_workflow_follows_every_local_form(
+    tmp_path: Path, prefix: str, level: str
+) -> None:
+    called = _job(f"runs-on: {HOSTED}\nsteps:\n  - uses: actions/setup-go@{SHA[:40]}\n")
+    text = _calls(f"{prefix}.github/workflows/b.yml", level)
+    problems = _check(
+        tmp_path, text, name="release.yml", extra={"workflows/b.yml": called}
+    )
+    assert len(problems) == 1
+    assert "b.yml" in problems[0]
+
+
+def test_an_action_the_release_does_not_reach_may_use_any_action(
+    tmp_path: Path,
+) -> None:
+    text = _calls(f"actions/setup-go@{SHA[:40]}", "step")
+    assert _check(tmp_path, text, name="ci.yml") == []
+
+
+@pytest.mark.parametrize("prefix", ["./", "$/"])
+def test_a_local_call_outside_the_repository_is_refused(
+    tmp_path: Path, prefix: str
+) -> None:
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside" / "action.yml").write_text(
+        "runs:\n  using: composite\n  steps: []\n", encoding="utf-8"
+    )
+    text = _calls(f"{prefix}../outside", "step")
+    assert len(_check(tmp_path / "repo", text, name="release.yml")) == 1
+
+
+def test_the_release_workflow_names_actions_without_regard_to_case(
+    tmp_path: Path,
+) -> None:
+    text = _calls(f"Actions/Checkout@{SHA[:40]}", "step")
+    assert _check(tmp_path, text, name="release.yml") == []
+
+
+def test_a_cache_input_of_a_called_workflow_is_refused(tmp_path: Path) -> None:
+    text = (
+        "on: push\njobs:\n  a:\n    uses: ./.github/workflows/b.yml\n"
+        "    with: { cache: true }\n"
+    )
+    ok = _job(f"runs-on: {HOSTED}\nsteps: []\n")
+    extra = {"workflows/b.yml": ok}
+    problems = _check(tmp_path, text, name="release.yml", extra=extra)
+    assert len(problems) == 1
+    assert "jobs.a.with.cache" in problems[0]
+
+
+def test_both_action_files_of_a_directory_are_read(tmp_path: Path) -> None:
+    release = _job(f"runs-on: {HOSTED}\nsteps:\n  - uses: ./.github/actions/x\n")
+    clean = "runs:\n  using: composite\n  steps: []\n"
+    cached = (
+        f"runs:\n  using: composite\n  steps:\n    - uses: actions/cache@{SHA[:40]}\n"
+    )
+    extra = {"actions/x/action.yml": clean, "actions/x/action.yaml": cached}
+    assert len(_check(tmp_path, release, name="release.yml", extra=extra)) >= 1
+
+
+@pytest.mark.parametrize(
+    "path", ["a\\u0000b", "a" * 300, "README.md", ".github/workflows/release.yml/"]
+)
+def test_a_local_call_that_is_no_workflow_or_action_is_refused(
+    tmp_path: Path, path: str
+) -> None:
+    (tmp_path / "README.md").write_text("x\n", encoding="utf-8")
+    text = _calls(f'"./{path}"', "step")
+    assert len(_check(tmp_path, text, name="release.yml")) == 1
+
+
+def test_a_relative_workflows_path_reports_each_problem_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = "on: push\njobs:\n  a:\n    uses: ./.github/workflows/b.yml\n"
+    bad = "on: push\njobs:\n  a:\n    runs-on: self-hosted\n    steps: []\n"
+    extra = {"workflows/b.yml": bad}
+    _check(tmp_path, release, name="release.yml", extra=extra)
+    monkeypatch.chdir(tmp_path)
+    problems = workflow_lint.explicit_problems(Path(".github/workflows"))
+    assert len(problems) == 1
