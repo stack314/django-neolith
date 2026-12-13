@@ -1903,8 +1903,9 @@ def release_build(
     ``PIP_CONSTRAINT``. Its own pins are the only ones it carries: what they
     and ``.`` depend on floats at every build. When
     an upstream release breaks a series, a ``constraints`` file (see
-    ``constraints_file``) is the lever; it is given to the install step as
-    ``PIP_CONSTRAINT``, and to no other step.
+    ``constraints_file``) is the lever; it is given to pip's install step as
+    ``--constraint``, and to no other step. It pins what pip resolves for the
+    install, not the build requirements pip installs in isolation to build ``.``.
 
     Args:
         release: The release to build.
@@ -1969,9 +1970,9 @@ def release_build(
     # Only the series' own constraints file constrains its install.
     env.pop("PIP_CONSTRAINT", None)
     python = home / "venv" / "bin" / "python"
-    install_env = dict(env)
-    if constraints is not None:
-        install_env["PIP_CONSTRAINT"] = str(constraints.resolve())
+    # An argument, not PIP_CONSTRAINT: pip splits that variable on whitespace,
+    # so a checkout path with a space would break the install.
+    pinned = ["--constraint", str(constraints.resolve())] if constraints else []
     for args in (
         [sys.executable, "-m", "venv", str(home / "venv")],
         [
@@ -1984,12 +1985,11 @@ def release_build(
             "--group",
             "docs",
             f"Django=={django}",
+            *pinned,
         ],
         [str(python), "scripts/docs.py", "check"],
     ):
-        problems = _step(
-            args, source, install_env if args[1:3] == ["-m", "pip"] else env
-        )
+        problems = _step(args, source, env)
         if problems:
             return None, source, [f"{said}: {line}" for line in problems]
     html = source / "build" / "docs" / "html"
@@ -2457,6 +2457,16 @@ def publish(
         root, releases, built[0][1] or out / "no-site"
     ).items():
         (site / name).write_text(text, encoding="utf-8")
+    # llms_file leaves out a page the newest release lacks, so a typo in
+    # _LLMS_PAGES would pass unseen; a page of the dev build exists, a typo
+    # does not.
+    # When the dev build made no HTML, check has said so once.
+    if (out / "html").is_dir():
+        problems += [
+            f"llms.txt: {path!r} has no page in the development build"
+            for _, path, _, _ in _LLMS_PAGES
+            if not (out / "html" / path / "index.html").is_file()
+        ]
     problems += root_problems(root, site, built[0][2])
     return Result(site, problems)
 

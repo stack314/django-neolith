@@ -2722,23 +2722,56 @@ def test_a_release_build_gives_its_constraints_to_the_install_only(
     calls = _fake_steps(monkeypatch, _RELEASED_HOME)
     _, _, problems = docs.release_build(_release_of(data), tmp_path, constraints)
     assert problems == []
+    # The install step gets the file as an argument and no step gets the
+    # variable (pip splits it on whitespace).
     assert [
-        (args[1:3] == ["-m", "pip"], "PIP_CONSTRAINT" in env) for args, _, env in calls
+        ("--constraint" in args, "PIP_CONSTRAINT" in env) for args, _, env in calls
     ] == [
         (False, False),
-        (True, True),
+        (True, False),
         (False, False),
     ]
-    assert calls[1][2]["PIP_CONSTRAINT"] == str(constraints)
+    assert calls[1][0][-2:] == ["--constraint", str(constraints)]
     calls.clear()
-    # None given: nothing is inherited either.
+    # None given: no argument, and nothing inherited either.
     monkeypatch.setenv("PIP_CONSTRAINT", "/inherited.txt")
     docs.release_build(_release_of(data), tmp_path)
     assert all("PIP_CONSTRAINT" not in env for _, _, env in calls)
+    assert all("--constraint" not in args for args, _, _ in calls)
     calls.clear()
     monkeypatch.chdir(tmp_path)
     docs.release_build(_release_of(data), tmp_path, Path("0.1.txt"))
-    assert calls[1][2]["PIP_CONSTRAINT"] == str(tmp_path / "0.1.txt")
+    assert calls[1][0][-2:] == ["--constraint", str(tmp_path / "0.1.txt")]
+    calls.clear()
+    # A path with a space stays one argument.
+    spaced = tmp_path / "a b" / "0.1.txt"
+    docs.release_build(_release_of(data), tmp_path, spaced)
+    assert calls[1][0][-2:] == ["--constraint", str(spaced)]
+
+
+def test_publish_reports_an_llms_page_the_development_build_lacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A page only the release lacks waits; a path no build has is a typo.
+    monkeypatch.delenv("PIP_CONSTRAINT", raising=False)
+    monkeypatch.setattr(
+        docs,
+        "_LLMS_PAGES",
+        (*docs._LLMS_PAGES, ("Optional", "guides/tpyo/", "Typo", "x")),
+    )
+    out = tmp_path / "out"
+
+    def build(release: docs.Release, where: Path) -> tuple[None, None, list[str]]:
+        return None, None, []
+
+    def stage_pages(root: Path, out: Path, extra: object = None) -> list[str]:
+        _pages(docs.stage(root, out).path, out / "html")
+        return []
+
+    monkeypatch.setattr(docs, "check", stage_pages)
+    result = docs.publish(ROOT, out, None, list(RELEASES), build)
+    assert [p for p in result.problems if p.startswith("llms.txt: 'guides/tpyo/'")]
+    assert not [p for p in result.problems if "'concepts/'" in p]
 
 
 def test_publish_gives_each_series_its_own_constraints_and_main_none(
@@ -2772,6 +2805,18 @@ def test_publish_gives_each_series_its_own_constraints_and_main_none(
     docs.publish(root, tmp_path / "out", None, list(RELEASES))
     assert seen == {"0.1.0": (constraints / "0.1.txt").resolve(), "0.0.9": None}
     assert "PIP_CONSTRAINT" not in os.environ
+
+
+def test_publish_reports_a_dev_build_with_no_html_once_not_per_llms_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("PIP_CONSTRAINT", raising=False)
+    monkeypatch.setattr(docs, "check", lambda root, out, extra=None: ["no HTML"])
+    result = docs.publish(
+        ROOT, tmp_path / "out", None, list(RELEASES), lambda r, o: (None, None, [])
+    )
+    assert "no HTML" in result.problems
+    assert not [p for p in result.problems if p.startswith("llms.txt:")]
 
 
 def test_a_development_version_is_a_dev_one_or_one_publishing_asks_for(
