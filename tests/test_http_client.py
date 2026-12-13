@@ -698,10 +698,10 @@ def test_a_deadline_reached_exactly_on_a_ready_connection_touches_no_socket(
         sock.sendall(OK)
         seen.append(read_request(sock))
 
-    pool, provider = provide(script)
-    call(pool)
     clock = Clock()
     monkeypatch.setattr(_http, "_now", clock)
+    pool, provider = provide(script)
+    call(pool)
     error = fails(pool, deadline=clock.at)
     assert (error.kind, error.message, error.phase) == ("timeout", _LATE, "writing")
     provider.finish()
