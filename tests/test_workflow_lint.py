@@ -1,0 +1,332 @@
+"""The workflow lint: each place a runner, an image or a cache can appear."""
+
+from __future__ import annotations
+
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from scripts import workflow_lint
+
+REPO = Path(__file__).resolve().parent.parent
+SHA = "0" * 64
+PINNED = f"python:3.12@sha256:{SHA}"
+HOSTED = "ubuntu-24.04"
+MATRIX = "${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}"
+
+
+def _check(
+    tmp_path: Path,
+    workflow: str,
+    *,
+    name: str = "ci.yml",
+    extra: dict[str, str] | None = None,
+) -> list[str]:
+    """The problems in a repository whose ``.github`` holds the given files."""
+    for relative, text in {f"workflows/{name}": workflow, **(extra or {})}.items():
+        path = tmp_path / ".github" / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(textwrap.dedent(text), encoding="utf-8")
+    return workflow_lint.explicit_problems(tmp_path / ".github" / "workflows")
+
+
+def _job(body: str) -> str:
+    return "on: push\njobs:\n  a:\n" + textwrap.indent(textwrap.dedent(body), "    ")
+
+
+@pytest.mark.parametrize("key", ["runs-on", '"runs-on"', "'runs-on'"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        HOSTED,
+        '"ubuntu-24.04-arm"',
+        MATRIX,
+    ],
+)
+def test_a_named_runner_is_allowed(tmp_path: Path, key: str, value: str) -> None:
+    assert _check(tmp_path, _job(f"{key}: {value}\nsteps: []\n")) == []
+
+
+@pytest.mark.parametrize("key", ["runs-on", '"runs-on"', "'runs-on'"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "self-hosted",
+        "Self-Hosted",
+        "[self-hosted, linux]",
+        "[ubuntu-24.04]",
+        "{ group: my-group }",
+        "{ group: my-group, labels: [ubuntu-24.04] }",
+        "${{ vars.RUNNER }}",
+        "ubuntu-my-box",
+        "ubuntu-latest",
+        "${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || matrix.runner }}",
+        "${{ needs.plan.outputs.runner || 'ubuntu-24.04' }}",
+        "${{ github.actor == 'x' && 'ubuntu-24.04' || 'ubuntu-24.04' }}",
+        "${{ fromJSON(vars.RUNNERS) }}",
+        f"{MATRIX}-self",
+        f"ubuntu-24.04 {MATRIX}",
+        "my-label",
+    ],
+)
+def test_any_other_runner_is_refused(tmp_path: Path, key: str, value: str) -> None:
+    problems = _check(tmp_path, _job(f"{key}: {value}\nsteps: []\n"))
+    assert len(problems) == 1
+    assert "runs-on" in problems[0]
+
+
+def test_a_runner_given_in_block_form_is_refused(tmp_path: Path) -> None:
+    body = "runs-on:\n  - self-hosted\n  - linux\nsteps: []\n"
+    assert len(_check(tmp_path, _job(body))) == 1
+
+
+def test_an_anchored_runner_is_read_as_what_it_is(tmp_path: Path) -> None:
+    body = "runs-on: &r self-hosted\nsteps: []\n"
+    assert len(_check(tmp_path, _job(body) + "  b:\n    runs-on: *r\n")) == 2
+
+
+@pytest.mark.parametrize("place", ["container", "services"])
+@pytest.mark.parametrize("quoted", [False, True])
+@pytest.mark.parametrize("form", ["string", "mapping"])
+def test_an_image_without_a_digest_is_refused(
+    tmp_path: Path, place: str, quoted: bool, form: str
+) -> None:
+    def field(image: str) -> str:
+        key = '"image"' if quoted else "image"
+        if place == "container":
+            return (
+                f"container: {image}\n"
+                if form == "string"
+                else f"container:\n  {key}: {image}\n"
+            )
+        entry = image if form == "string" else f"{{ {key}: {image} }}"
+        return f"services:\n  db: {entry}\n"
+
+    base = f"runs-on: {HOSTED}\nsteps: []\n"
+    assert _check(tmp_path, _job(base + field(PINNED))) == []
+    problems = _check(tmp_path, _job(base + field("python:3.12")))
+    assert len(problems) == 1
+    assert place in problems[0]
+
+
+def test_a_container_image_by_expression_is_refused(tmp_path: Path) -> None:
+    body = (
+        f"runs-on: {HOSTED}\ncontainer: ${{{{ vars.IMAGE }}}}@sha256:{SHA}\nsteps: []\n"
+    )
+    assert len(_check(tmp_path, _job(body))) == 1
+
+
+@pytest.mark.parametrize("key", ["uses", '"uses"'])
+def test_a_docker_step_needs_a_digest(tmp_path: Path, key: str) -> None:
+    def job(image: str) -> str:
+        return _job(f"runs-on: {HOSTED}\nsteps:\n  - {key}: docker://{image}\n")
+
+    assert _check(tmp_path, job(f"alpine@sha256:{SHA}")) == []
+    assert len(_check(tmp_path, job("alpine:3.19"))) == 1
+    assert len(_check(tmp_path, job("alpine:3.19").replace("docker", "DOCKER"))) == 1
+
+
+RELEASE_JOB = (
+    f"runs-on: {HOSTED}\nsteps:\n  - uses: actions/setup-python@{SHA[:40]}\n    with:\n"
+)
+
+
+@pytest.mark.parametrize(
+    "key", ["cache", '"cache"', "cache-dependency-path", "enable-cache", "Cache"]
+)
+def test_the_release_workflow_has_no_cache_setting(tmp_path: Path, key: str) -> None:
+    body = RELEASE_JOB + f"      {key}: pip\n"
+    problems = _check(tmp_path, _job(body), name="release.yml")
+    assert len(problems) == 1
+    assert "release.yml" in problems[0]
+    # The same setting elsewhere is not the release workflow's business.
+    assert _check(tmp_path / "other", _job(body), name="ci.yml") == []
+
+
+def test_the_release_workflow_in_flow_style_has_no_cache_setting(
+    tmp_path: Path,
+) -> None:
+    body = (
+        f"runs-on: {HOSTED}\nsteps:\n  - {{ uses: 'actions/setup-python@{SHA[:40]}',"
+        " with: { python-version: '3.12', 'cache': pip } }\n"
+    )
+    assert len(_check(tmp_path, _job(body), name="release.yaml")) == 1
+
+
+@pytest.mark.parametrize(
+    "action",
+    ["actions/cache", "actions/cache/restore", "Actions/Cache", "astral-sh/setup-uv"],
+)
+def test_the_release_workflow_does_not_use_a_cache_action(
+    tmp_path: Path, action: str
+) -> None:
+    body = f"runs-on: {HOSTED}\nsteps:\n  - uses: {action}@{SHA[:40]}\n"
+    assert len(_check(tmp_path, _job(body), name="release.yml")) == 1
+
+
+def test_a_cache_in_a_local_workflow_the_release_calls_is_refused(
+    tmp_path: Path,
+) -> None:
+    release = "on: push\njobs:\n  a:\n    uses: ./.github/workflows/build.yml\n"
+    build = _job(RELEASE_JOB + "      cache: pip\n")
+    problems = _check(
+        tmp_path, release, name="release.yml", extra={"workflows/build.yml": build}
+    )
+    assert len(problems) == 1
+    assert "build.yml" in problems[0]
+    # Not called by the release: the same file is allowed.
+    other = "on: push\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    steps: []\n"
+    assert (
+        _check(
+            tmp_path, other, name="release.yml", extra={"workflows/build.yml": build}
+        )
+        == []
+    )
+
+
+@pytest.mark.parametrize(
+    "call", ["./.github/actions/setup", "./.github/actions/setup/"]
+)
+def test_a_cache_in_a_local_action_the_release_calls_is_refused(
+    tmp_path: Path, call: str
+) -> None:
+    release = _job(f"runs-on: {HOSTED}\nsteps:\n  - uses: {call}\n")
+    action = f"""
+        name: setup
+        runs:
+          using: composite
+          steps:
+            - uses: actions/setup-python@{SHA[:40]}
+              with:
+                cache: pip
+        """
+    problems = _check(
+        tmp_path,
+        release,
+        name="release.yml",
+        extra={"actions/setup/action.yml": action},
+    )
+    assert len(problems) == 1
+    assert "action.yml" in problems[0]
+
+
+def test_a_nested_local_call_is_followed(tmp_path: Path) -> None:
+    release = "on: push\njobs:\n  a:\n    uses: ./.github/workflows/b.yml\n"
+    b = "on: push\njobs:\n  a:\n    uses: ./.github/workflows/c.yml\n"
+    c = _job(RELEASE_JOB + "      cache: pip\n")
+    extra = {"workflows/b.yml": b, "workflows/c.yml": c}
+    assert len(_check(tmp_path, release, name="release.yml", extra=extra)) == 1
+
+
+def test_a_call_loop_ends(tmp_path: Path) -> None:
+    loop = "on: push\njobs:\n  a:\n    uses: ./.github/workflows/release.yml\n"
+    assert _check(tmp_path, loop, name="release.yml") == []
+
+
+def test_the_local_actions_get_the_runner_and_image_rules(tmp_path: Path) -> None:
+    action = """
+        runs:
+          using: composite
+          steps:
+            - uses: docker://alpine:3.19
+        """
+    ok = _job(f"runs-on: {HOSTED}\nsteps: []\n")
+    problems = _check(tmp_path, ok, extra={"actions/x/action.yml": action})
+    assert len(problems) == 1
+    assert "action.yml" in problems[0]
+
+
+def test_text_that_only_looks_like_a_banned_value_is_allowed(tmp_path: Path) -> None:
+    body = (
+        f"# no self-hosted here\nname: self-hosted is not allowed\nruns-on: {HOSTED}\n"
+        "steps:\n  - run: \"echo 'cache: pip, self-hosted, docker://x'\"\n"
+    )
+    assert _check(tmp_path, _job(body), name="release.yml") == []
+
+
+def test_a_file_that_is_not_yaml_is_a_problem(tmp_path: Path) -> None:
+    problems = _check(tmp_path, "jobs: [unclosed\n")
+    assert len(problems) == 1
+    assert "YAML" in problems[0]
+
+
+@pytest.mark.parametrize("name", ["ci.yml", "release.yml"])
+def test_todays_workflows_have_no_problems(name: str) -> None:
+    assert workflow_lint.explicit_problems(REPO / ".github" / "workflows") == []
+    assert (REPO / ".github" / "workflows" / name).is_file()
+
+
+def _pins(tmp_path: Path, pyproject: str, requirements: str) -> list[str]:
+    (tmp_path / ".github").mkdir()
+    (tmp_path / "pyproject.toml").write_text(pyproject, encoding="utf-8")
+    path = tmp_path / ".github" / "workflow-lint-requirements.txt"
+    path.write_text(requirements, encoding="utf-8")
+    return workflow_lint.pin_problems(tmp_path)
+
+
+def test_the_pinned_versions_must_agree(tmp_path: Path) -> None:
+    group = 'workflows = ["zizmor==1.0", "pyyaml==6.0"]\n'
+    same = (
+        "zizmor==1.0 \\\n    --hash=sha256:aa\npyyaml==6.0 \\\n    --hash=sha256:bb\n"
+    )
+    assert _pins(tmp_path, group, same) == []
+
+
+@pytest.mark.parametrize(
+    ("group", "requirements"),
+    [
+        ('["zizmor==1.1", "pyyaml==6.0"]', "zizmor==1.0\npyyaml==6.0\n"),
+        ('["zizmor==1.0", "pyyaml==6.1"]', "zizmor==1.0\npyyaml==6.0\n"),
+        ('["zizmor==1.0"]', "zizmor==1.0\npyyaml==6.0\n"),
+        ('["zizmor==1.0", "pyyaml==6.0"]', "zizmor==1.0\n"),
+    ],
+)
+def test_pinned_versions_that_differ_are_a_problem(
+    tmp_path: Path, group: str, requirements: str
+) -> None:
+    assert len(_pins(tmp_path, f"workflows = {group}\n", requirements)) == 1
+
+
+def test_the_pins_in_the_repository_agree() -> None:
+    assert workflow_lint.pin_problems() == []
+
+
+def test_an_image_needs_a_whole_digest(tmp_path: Path) -> None:
+    body = f"runs-on: {HOSTED}\ncontainer: alpine@sha256:zz\nsteps: []\n"
+    assert len(_check(tmp_path, _job(body))) == 1
+
+
+def test_a_docker_local_action_needs_a_digest(tmp_path: Path) -> None:
+    action = """
+        runs:
+          using: docker
+          image: docker://alpine:3
+        """
+    ok = _job(f"runs-on: {HOSTED}\nsteps: []\n")
+    problems = _check(tmp_path, ok, extra={"actions/x/action.yml": action})
+    assert len(problems) == 1
+    assert "runs.image" in problems[0]
+
+
+def test_a_nested_local_action_is_checked(tmp_path: Path) -> None:
+    action = "runs:\n  using: composite\n  steps:\n    - uses: docker://alpine:3\n"
+    ok = _job(f"runs-on: {HOSTED}\nsteps: []\n")
+    assert len(_check(tmp_path, ok, extra={"actions/a/b/action.yml": action})) == 1
+
+
+def test_a_local_action_outside_the_actions_directory_is_checked(
+    tmp_path: Path,
+) -> None:
+    body = f"runs-on: {HOSTED}\nsteps:\n  - uses: ./tools/act\n"
+    action = "runs:\n  using: composite\n  steps:\n    - uses: docker://alpine:3\n"
+    (tmp_path / "tools" / "act").mkdir(parents=True)
+    (tmp_path / "tools" / "act" / "action.yml").write_text(action, encoding="utf-8")
+    assert len(_check(tmp_path, _job(body))) == 1
+
+
+def test_a_file_that_is_not_text_is_a_problem(tmp_path: Path) -> None:
+    path = tmp_path / ".github" / "workflows" / "x.yml"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"\xff\xfe\x00")
+    assert len(workflow_lint.explicit_problems(path.parent)) == 1
