@@ -66,6 +66,27 @@ jobs:
           "$RUNNER_TEMP/docs/bin/python" -m pip install . --group docs "Django~=5.2.0"
           "$RUNNER_TEMP/docs/bin/python" scripts/docs.py publish --out "$RUNNER_TEMP/site"
 
+  workflows:
+    # The workflows are linted: no pull_request_target or workflow_run
+    # trigger, no contributor-controlled value in a run script, every action
+    # pinned to a full commit SHA, no self-hosted runner, and no cache in the
+    # release workflow (scripts/workflow_lint.py).
+    name: Lint the workflows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install zizmor, pinned by version and hash
+        run: python -m pip install --require-hashes -r .github/zizmor-requirements.txt
+      - run: python scripts/workflow_lint.py
+
   test:
     # ADR 0012: the floor and the newest supported pair, on x86-64 and arm64.
     name: Python ${{ matrix.python }}, Django ${{ matrix.django }}, ${{ matrix.arch }}
