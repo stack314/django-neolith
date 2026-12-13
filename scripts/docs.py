@@ -2460,11 +2460,13 @@ def publish(
     # llms_file leaves out a page the newest release lacks, so a typo in
     # _LLMS_PAGES would pass unseen; a page of the dev build exists, a typo
     # does not.
-    problems += [
-        f"llms.txt: {path!r} has no page in the development build"
-        for _, path, _, _ in _LLMS_PAGES
-        if not (out / "html" / path / "index.html").is_file()
-    ]
+    # When the dev build made no HTML, check has said so once.
+    if (out / "html").is_dir():
+        problems += [
+            f"llms.txt: {path!r} has no page in the development build"
+            for _, path, _, _ in _LLMS_PAGES
+            if not (out / "html" / path / "index.html").is_file()
+        ]
     problems += root_problems(root, site, built[0][2])
     return Result(site, problems)
 

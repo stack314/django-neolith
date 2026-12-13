@@ -2807,6 +2807,18 @@ def test_publish_gives_each_series_its_own_constraints_and_main_none(
     assert "PIP_CONSTRAINT" not in os.environ
 
 
+def test_publish_reports_a_dev_build_with_no_html_once_not_per_llms_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("PIP_CONSTRAINT", raising=False)
+    monkeypatch.setattr(docs, "check", lambda root, out, extra=None: ["no HTML"])
+    result = docs.publish(
+        ROOT, tmp_path / "out", None, list(RELEASES), lambda r, o: (None, None, [])
+    )
+    assert "no HTML" in result.problems
+    assert not [p for p in result.problems if p.startswith("llms.txt:")]
+
+
 def test_a_development_version_is_a_dev_one_or_one_publishing_asks_for(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
