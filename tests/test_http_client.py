@@ -660,10 +660,16 @@ def test_the_deadline_cuts_a_drip(
 
 
 class Clock:
-    """This host's clock, held still by the test."""
+    """This host's clock, held still by the test.
+
+    It starts at a whole number of seconds: from the host's own reading, a
+    second added and then taken away can come back a rounding step over one
+    (255.6317825229074 + 1.0 - 255.6317825229074), and a test of a boundary
+    in time would pass or fail with the host's uptime.
+    """
 
     def __init__(self) -> None:
-        self.at = now()
+        self.at = 1000.0
 
     def __call__(self) -> float:
         return self.at
