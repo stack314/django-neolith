@@ -1876,8 +1876,19 @@ def _step(args: Sequence[str], cwd: Path, env: Mapping[str, str]) -> list[str]:
     return [f"{' '.join(map(str, args[1:3]))} exited {done.returncode}", *lines[-40:]]
 
 
+#: Where a series' optional constraints file lives, under the repository root:
+#: ``<CONSTRAINTS>/<X.Y>.txt``.
+CONSTRAINTS = "docs/site/constraints"
+
+
+def constraints_file(root: Path, release: Release) -> Path | None:
+    """The constraints file of ``release``'s series, or None if it has none."""
+    path = root / CONSTRAINTS / f"{release.series}.txt"
+    return path.resolve() if path.is_file() else None
+
+
 def release_build(
-    release: Release, out: Path
+    release: Release, out: Path, constraints: Path | None = None
 ) -> tuple[Path | None, Path | None, list[str]]:
     """Build the documentation of ``release`` from its sdist, as a release build.
 
@@ -1888,7 +1899,17 @@ def release_build(
     ``scripts/docs.py check`` builds and checks its site. The build inherits
     no variable of ``_UNINHERITED``'s prefixes (``DEVELOPMENT_VARIABLE`` among
     them) and no ``VIRTUAL_ENV``, and sees no git repository around it, so it
-    is a release build of the release's files alone.
+    is a release build of the release's files alone, with no inherited
+    ``PIP_CONSTRAINT``. Its own pins are the only ones it carries: what they
+    and ``.`` depend on floats at every build. When
+    an upstream release breaks a series, a ``constraints`` file (see
+    ``constraints_file``) is the lever; it is given to the install step as
+    ``PIP_CONSTRAINT``, and to no other step.
+
+    Args:
+        release: The release to build.
+        out: Where to build.
+        constraints: A pip constraints file for the install step, if any.
 
     Returns:
         The HTML, the release's source tree, and one line per problem; the
@@ -1945,7 +1966,12 @@ def release_build(
         if not key.startswith(_UNINHERITED) and key != "VIRTUAL_ENV"
     }
     env["GIT_CEILING_DIRECTORIES"] = str(home)
+    # Only the series' own constraints file constrains its install.
+    env.pop("PIP_CONSTRAINT", None)
     python = home / "venv" / "bin" / "python"
+    install_env = dict(env)
+    if constraints is not None:
+        install_env["PIP_CONSTRAINT"] = str(constraints.resolve())
     for args in (
         [sys.executable, "-m", "venv", str(home / "venv")],
         [
@@ -1961,7 +1987,9 @@ def release_build(
         ],
         [str(python), "scripts/docs.py", "check"],
     ):
-        problems = _step(args, source, env)
+        problems = _step(
+            args, source, install_env if args[1:3] == ["-m", "pip"] else env
+        )
         if problems:
             return None, source, [f"{said}: {line}" for line in problems]
     html = source / "build" / "docs" / "html"
@@ -2015,7 +2043,10 @@ def versions_file(releases: Sequence[Release]) -> str:
 
 
 #: The pages ``llms.txt`` lists, under the newest release: title and what
-#: each holds.
+#: each holds. This list is ``main``'s, the pages are the release's: an entry
+#: whose page the newest release does not have yet is left out, so a page
+#: added on ``main`` (under ``dev/`` only) may be listed here in the same
+#: change and shows up in ``llms.txt`` after the next release.
 _LLMS_PAGES = (
     ("Docs", "", "Home", "what this version does, and where to read next"),
     ("Docs", "concepts/", "Concepts", "apps, contracts, connectors and modes"),
@@ -2037,8 +2068,12 @@ _LLMS_PAGES = (
 )
 
 
-def llms_file(latest: Release) -> str:
-    """``llms.txt``, in the form llmstxt.org describes: the newest release."""
+def llms_file(latest: Release, html: Path | None = None) -> str:
+    """``llms.txt``, in the form llmstxt.org describes: the newest release.
+
+    Only the pages of ``_LLMS_PAGES`` that ``html``, the newest release's
+    site, has are listed; by default (None), all.
+    """
     lines = [
         "# Neolith",
         "",
@@ -2052,6 +2087,8 @@ def llms_file(latest: Release) -> str:
     ]
     section = ""
     for heading, path, title, holds in _LLMS_PAGES:
+        if html is not None and not (html / path / "index.html").is_file():
+            continue
         if heading != section:
             lines += ["", f"## {heading}", ""]
             section = heading
@@ -2087,8 +2124,13 @@ the newest, leads to every part of it. The
 """
 
 
-def root_files(root: Path, releases: Sequence[Release]) -> dict[str, str]:
+def root_files(
+    root: Path, releases: Sequence[Release], html: Path | None = None
+) -> dict[str, str]:
     """The files at the top of the published site, by name.
+
+    ``html`` is the newest release's site, which ``llms.txt``'s pages must be
+    in (see ``llms_file``).
 
     Raises:
         DocsError: ``releases`` is empty.
@@ -2098,7 +2140,7 @@ def root_files(root: Path, releases: Sequence[Release]) -> dict[str, str]:
     return {
         "_redirects": redirects_file(root, releases[0]),
         "versions.json": versions_file(releases),
-        "llms.txt": llms_file(releases[0]),
+        "llms.txt": llms_file(releases[0], html),
         "404.html": not_found_file(releases[0]),
     }
 
@@ -2345,9 +2387,8 @@ def publish(
     out: Path = OUT,
     extra: Mapping[str, str] | None = None,
     releases: Sequence[Release] | None = None,
-    build_release: Callable[
-        [Release, Path], tuple[Path | None, Path | None, list[str]]
-    ] = release_build,
+    build_release: Callable[[Release, Path], tuple[Path | None, Path | None, list[str]]]
+    | None = None,
 ) -> Result:
     """Check a development build and the releases, and assemble the site.
 
@@ -2364,7 +2405,8 @@ def publish(
         extra: Pages to stage beside the site's, for the tests.
         releases: The releases to publish, newest first; by default, what
             ``fetch_releases`` finds on PyPI.
-        build_release: What builds a release's HTML (``release_build``).
+        build_release: What builds a release's HTML; by default,
+            ``release_build`` with the series' ``constraints_file`` of ``root``.
 
     Returns:
         The site's directory, with the problems of every step.
@@ -2373,6 +2415,13 @@ def publish(
         DocsError: ``out`` is not a safe place to build.
     """
     out = prepare_out(root, out)
+    if build_release is None:
+
+        def build_release(
+            release: Release, out: Path
+        ) -> tuple[Path | None, Path | None, list[str]]:
+            return release_build(release, out, constraints_file(root, release))
+
     previous = os.environ.get(DEVELOPMENT_VARIABLE)
     os.environ[DEVELOPMENT_VARIABLE] = "1"
     try:
@@ -2402,7 +2451,11 @@ def publish(
             shutil.copytree(html, site / release.series, ignore=ignore)
     if not releases:
         return Result(site, problems)
-    for name, text in root_files(root, releases).items():
+    # A newest release that failed to build has no pages: its failure is
+    # reported once, not again as each page of llms.txt.
+    for name, text in root_files(
+        root, releases, built[0][1] or out / "no-site"
+    ).items():
         (site / name).write_text(text, encoding="utf-8")
     problems += root_problems(root, site, built[0][2])
     return Result(site, problems)

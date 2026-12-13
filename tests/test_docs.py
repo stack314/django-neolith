@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import types
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -2312,6 +2313,18 @@ def test_a_release_older_than_the_one_chosen_is_not_read() -> None:
         ([_sdist("0.1.1", url=None)], "at '', not at PyPI's address"),
         ([_sdist("0.1.1", url=_URL.replace("https", "http") + "/x")], "not at PyPI"),
         ([_sdist("0.1.1", url="https://example.org/x.tar.gz")], "not at PyPI"),
+        (
+            # A sound path on another host: only the host is wrong.
+            [
+                _sdist(
+                    "0.1.1",
+                    url="https://example.org/packages/ab/cd/"
+                    + "e" * 60
+                    + "/django_neolith-0.1.1.tar.gz",
+                )
+            ],
+            "not at PyPI",
+        ),
         ([_sdist("0.1.1", url=_URL + "/django_neolith-0.1.0.tar.gz")], "not at PyPI"),
         ([_sdist("0.1.1", url=_URL + "/../django_neolith-0.1.1.tar.gz")], "not at"),
         ([_sdist("0.1.1", url=_URL + "/django_neolith-0.1.1.tar.gz\n")], "not at"),
@@ -2445,7 +2458,9 @@ def test_a_release_is_built_from_its_sdist_with_its_own_script_as_a_release(
 ) -> None:
     data = _sdist_bytes("django_neolith-0.1.0", {"scripts/docs.py": "", "a.md": "x"})
     release = _release_of(data)
-    monkeypatch.setattr(docs, "_download", lambda url: data)
+    monkeypatch.setattr(
+        docs, "_download", lambda url: data if url == release.url else b""
+    )
     monkeypatch.setenv(docs.DEVELOPMENT_VARIABLE, "1")
     leaks = {
         "PYTHONPATH": str(ROOT / "src"),
@@ -2609,6 +2624,154 @@ def test_a_step_reports_its_status_and_the_end_of_its_output(tmp_path: Path) -> 
     assert docs._step([sys.executable, "-c", "pass"], tmp_path, {}) == []
     missing = docs._step([str(tmp_path / "missing")], tmp_path, {})
     assert missing[0].startswith(f"cannot run {tmp_path / 'missing'}: ")
+
+
+def test_a_step_runs_with_the_environment_it_is_given(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The child sees what was passed, not what this process has.
+    monkeypatch.delenv("ONLY_PASSED", raising=False)
+    monkeypatch.setenv("ONLY_INHERITED", "leak")
+    code = (
+        "import os, sys; print(os.environ.get('ONLY_PASSED'), "
+        "os.environ.get('ONLY_INHERITED'), os.getcwd()); sys.exit(1)"
+    )
+    said = docs._step([sys.executable, "-c", code], tmp_path, {"ONLY_PASSED": "yes"})
+    assert said[1:] == [f"yes None {tmp_path.resolve()}"]
+
+
+def _pages(source: Path, target: Path, left_out: Sequence[str] = ()) -> None:
+    """An empty page for each staged page of ``source``, but ``left_out``'s."""
+    for page in source.rglob("*.md"):
+        rel = page.relative_to(source).with_suffix("").as_posix()
+        rel = rel.removesuffix("index").rstrip("/")
+        if rel not in left_out:
+            (target / rel).mkdir(parents=True, exist_ok=True)
+            (target / rel / "index.html").write_text("<p>page</p>", encoding="utf-8")
+
+
+def test_publish_checks_the_root_files_against_the_newest_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The newest release lacks a record and the concepts page that main has:
+    # the old URLs are those of its documents, and llms.txt lists only what it
+    # has, so neither is a problem.
+    newest = sorted((ROOT / "docs" / "adr").glob("[0-9]*.md"))[-1].stem
+    release_source = tmp_path / "release"
+    (release_source / "spec").mkdir(parents=True)
+    shutil.copytree(ROOT / "docs" / "adr", release_source / "docs" / "adr")
+    (release_source / "docs" / "adr" / f"{newest}.md").unlink()
+    left_out = (f"adr/{newest}", "concepts")
+    out = tmp_path / "out"
+
+    def check(root: Path, out: Path, extra: object = None) -> list[str]:
+        assert "PIP_CONSTRAINT" not in os.environ
+        _pages(docs.stage(root, out).path, out / "html")
+        (out / "html" / ".buildinfo").write_text("x", encoding="utf-8")
+        return []
+
+    def build(release: docs.Release, where: Path) -> tuple[Path, Path, list[str]]:
+        assert where == out.resolve()
+        html = where / f"html-{release.version}"
+        shutil.copytree(where / "html", html)
+        for rel in left_out:
+            shutil.rmtree(html / rel)
+        return html, release_source, []
+
+    monkeypatch.delenv("PIP_CONSTRAINT", raising=False)
+    monkeypatch.setattr(docs, "check", check)
+    result = docs.publish(ROOT, out, None, list(RELEASES), build)
+    assert result.problems == []
+    assert not list(result.path.rglob(".buildinfo"))
+    text = (result.path / "llms.txt").read_text(encoding="utf-8")
+    assert "/0.1/concepts/)" not in text
+    assert "/0.1/reference/)" in text
+    assert sorted(path.name for path in result.path.iterdir() if path.is_dir()) == [
+        "0.0",
+        "0.1",
+        "dev",
+    ]
+
+
+def test_llms_txt_lists_only_the_pages_the_newest_release_has(tmp_path: Path) -> None:
+    (tmp_path / "concepts").mkdir()
+    (tmp_path / "spec").mkdir()  # a directory with no page
+    for page in (tmp_path / "index.html", tmp_path / "concepts" / "index.html"):
+        page.write_text("<p>x</p>", encoding="utf-8")
+    links = re.findall(r"\]\(([^)]+)\)", docs.llms_file(RELEASE, tmp_path))
+    assert links == [f"{docs.SITE_URL}0.1/", f"{docs.SITE_URL}0.1/concepts/"]
+    assert len(re.findall(r"\]\(", docs.llms_file(RELEASE))) == len(docs._LLMS_PAGES)
+    assert "## Optional" not in docs.llms_file(RELEASE, tmp_path)
+
+
+def test_a_constraints_file_is_the_series_own(tmp_path: Path) -> None:
+    constraints = tmp_path / docs.CONSTRAINTS
+    constraints.mkdir(parents=True)
+    (constraints / "0.1.txt").write_text("sphinx<9\n", encoding="utf-8")
+    assert docs.constraints_file(tmp_path, RELEASE) == (constraints / "0.1.txt")
+    assert docs.constraints_file(tmp_path, OLDER) is None
+
+
+def test_a_release_build_gives_its_constraints_to_the_install_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = _sdist_bytes("django_neolith-0.1.0", {"scripts/docs.py": ""})
+    monkeypatch.setattr(docs, "_download", lambda url: data)
+    monkeypatch.delenv("PIP_CONSTRAINT", raising=False)
+    constraints = tmp_path / "0.1.txt"
+    calls = _fake_steps(monkeypatch, _RELEASED_HOME)
+    _, _, problems = docs.release_build(_release_of(data), tmp_path, constraints)
+    assert problems == []
+    assert [
+        (args[1:3] == ["-m", "pip"], "PIP_CONSTRAINT" in env) for args, _, env in calls
+    ] == [
+        (False, False),
+        (True, True),
+        (False, False),
+    ]
+    assert calls[1][2]["PIP_CONSTRAINT"] == str(constraints)
+    calls.clear()
+    # None given: nothing is inherited either.
+    monkeypatch.setenv("PIP_CONSTRAINT", "/inherited.txt")
+    docs.release_build(_release_of(data), tmp_path)
+    assert all("PIP_CONSTRAINT" not in env for _, _, env in calls)
+    calls.clear()
+    monkeypatch.chdir(tmp_path)
+    docs.release_build(_release_of(data), tmp_path, Path("0.1.txt"))
+    assert calls[1][2]["PIP_CONSTRAINT"] == str(tmp_path / "0.1.txt")
+
+
+def test_publish_gives_each_series_its_own_constraints_and_main_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A copy of the repository is the root, so that the constraints are read
+    # from it and not from this checkout.
+    root = tmp_path / "root"
+    shutil.copytree(
+        ROOT, root, ignore=shutil.ignore_patterns(".git", "build", ".venv", "*.pyc")
+    )
+    constraints = root / docs.CONSTRAINTS
+    constraints.mkdir(parents=True)
+    (constraints / "0.1.txt").write_text("sphinx<9\n", encoding="utf-8")
+    monkeypatch.delenv("PIP_CONSTRAINT", raising=False)
+    seen: dict[str, Path | None] = {}
+
+    def build(
+        release: docs.Release, out: Path, given: Path | None = None
+    ) -> tuple[None, None, list[str]]:
+        seen[release.version] = given
+        return None, None, []
+
+    def check(root: Path, out: Path, extra: object = None) -> list[str]:
+        assert "PIP_CONSTRAINT" not in os.environ
+        (out / "html").mkdir(exist_ok=True)
+        return []
+
+    monkeypatch.setattr(docs, "release_build", build)
+    monkeypatch.setattr(docs, "check", check)
+    docs.publish(root, tmp_path / "out", None, list(RELEASES))
+    assert seen == {"0.1.0": (constraints / "0.1.txt").resolve(), "0.0.9": None}
+    assert "PIP_CONSTRAINT" not in os.environ
 
 
 def test_a_development_version_is_a_dev_one_or_one_publishing_asks_for(
