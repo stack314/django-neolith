@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-14
+
+### Changed
+
+- The documentation site is published for each release series, built from the sdist of that series' newest release: `/neolith/0.1/` holds the newest 0.1 release, and `latest` points at the newest series. `scripts/docs.py publish` also reports a page listed for `llms.txt` that the development build lacks, and passes a series' constraints to pip as `--constraint`.
+- The documentation and the sdist and wheel builds install from hash-locked files in `.github/locks`, with `--require-hashes`. `scripts/lock.sh` writes them and never picks a release younger than 7 days.
+- CI lints the workflows (`scripts/workflow_lint.py`, with zizmor): `pull_request_target` and `workflow_run` triggers, contributor-controlled values in `run:` and actions not pinned to a full commit are refused.
+- The type annotations of the ASGI calls and the command streams match django-stubs 6.1.3. Runtime behaviour is unchanged.
+
+### Fixed
+
+- A contract whose metaclass raises on, or silently drops, the write of `__neolith_contract__` is refused with `ContractDefinitionError`, naming the contract and the cause, instead of the metaclass's own exception or a contract that is recorded only at first use (spec 01, CON-53). The same holds for the checked-declaration attribute set on an app config class, which was refused when the write raised but not when it was dropped, and is now a `DeclarationError`.
+- Two tests no longer fail on a host that has been up a short time or reads the clock at an unlucky value: the frozen clock in the idle-expiry boundary test and the deadline-boundary test now starts at a whole second instead of the host's own reading.
+
 ## [0.1.0] - 2026-12-04
 
 ### Added
@@ -101,7 +115,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Each app's database (spec 05, [ADR 0009](docs/adr/0009-one-database-alias-per-app.md)): a hosted app that declares the `database` resource lives on its own alias, named by its label. `neolith.routers.AppRouter` keeps its models there and sends every other label to `default`, from labels alone: reads, writes and migrations go to the label's home, and relations are allowed only within one home, so two apps cannot share a transaction. Set-up refuses a hosted app with models and no `database` (`neolith.E014`) and a table name that `default`'s backend shortened (`neolith.E017`).
 - Runtime dependency on Pydantic v2 ([ADR 0006](docs/adr/0006-contracts-are-typed-and-published-as-openapi.md)).
 
-[Unreleased]: https://github.com/stack314/django-neolith/compare/v0.1.0...release/0.1.1
+[Unreleased]: https://github.com/stack314/django-neolith/compare/v0.1.1...main
+[0.1.1]: https://github.com/stack314/django-neolith/releases/tag/v0.1.1
 [0.1.0]: https://github.com/stack314/django-neolith/releases/tag/v0.1.0
 [0.1.0a4]: https://github.com/stack314/django-neolith/releases/tag/v0.1.0a4
 [0.1.0a3]: https://github.com/stack314/django-neolith/releases/tag/v0.1.0a3
