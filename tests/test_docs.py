@@ -1731,9 +1731,12 @@ def test_the_worker_serves_assets_only_on_the_routes_the_dashboard_sets() -> Non
 def test_the_build_command_publishes_as_ci_does() -> None:
     script = (ROOT / "scripts" / "workers_build.sh").read_text(encoding="utf-8")
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    install = '-m pip install . --group docs "Django~=5.2.0"'
-    assert install in script
-    assert install in ci
+    for install in (
+        "-m pip install --require-hashes -r .github/locks/docs.txt",
+        "-m pip install --no-deps --no-build-isolation .",
+    ):
+        assert install in script
+        assert install in ci
     assert "scripts/docs.py publish\n" in script
     assert "scripts/docs.py publish --out" in ci
     assert "set -eu\n" in script

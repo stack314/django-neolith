@@ -1,0 +1,9 @@
+# The tools that build and check the sdist and the wheel, in CI and in the
+# release workflow. hatchling is the build backend pyproject.toml names, so
+# the build runs with --no-isolation and installs nothing else.
+pip
+build
+twine
+hatchling
+# The README render in docs/releasing.md.
+readme-renderer[md]

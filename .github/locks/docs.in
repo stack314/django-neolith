@@ -1,0 +1,3 @@
+# The build backend that installs the project into the docs venv
+# (--no-build-isolation), locked with the docs packages.
+hatchling
