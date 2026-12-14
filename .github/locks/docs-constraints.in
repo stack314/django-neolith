@@ -1,0 +1,2 @@
+# The Django the docs build runs against (CI and scripts/workers_build.sh).
+Django~=5.2.0

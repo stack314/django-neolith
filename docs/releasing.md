@@ -193,12 +193,11 @@ Run every check on the tip of the release branch after the version pull request 
   "$WORK/dev/bin/python" scripts/docs.py check
   ```
   Expected: `docs: every check passed (check)`.
-- [ ] Build the sdist and the wheel with the tools the release workflow pins, check that the sdist carries every tracked file, and check their metadata.
+- [ ] Build the sdist and the wheel with the tools the release workflow locks, check that the sdist carries every tracked file, and check their metadata.
   ```
   "$PY_FLOOR" -m venv "$WORK/build"
-  "$WORK/build/bin/python" -m pip install -c .github/release-constraints.txt pip build twine
-  PIP_CONSTRAINT="$PWD/.github/release-constraints.txt" \
-    "$WORK/build/bin/python" -m build --outdir "$WORK/dist"
+  "$WORK/build/bin/python" -m pip install --require-hashes -r .github/locks/build-tools.txt
+  "$WORK/build/bin/python" -m build --no-isolation --outdir "$WORK/dist"
   "$PY_FLOOR" scripts/sdist_check.py "$WORK"/dist/*.tar.gz
   "$WORK/build/bin/python" -m twine check --strict "$WORK"/dist/*
   ```

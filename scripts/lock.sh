@@ -1,0 +1,30 @@
+#!/bin/sh
+# Refresh the hashed requirements files in .github/locks, from the repository
+# root:  python -m pip install --group lock && scripts/lock.sh
+# uv (pinned in the lock group of pyproject.toml) resolves for every platform
+# at once, so one file serves x86-64 and arm64 Linux. A release younger than
+# COOLDOWN_DAYS (7) is never picked, so a lock refresh does not take a package
+# in its first week. Review the diff, then commit it with the change that
+# asked for it.
+set -eu
+days="${COOLDOWN_DAYS:-7}"
+cutoff=$(python -c "import datetime as d, sys; print((d.datetime.now(d.timezone.utc) - d.timedelta(days=int(sys.argv[1]))).strftime('%Y-%m-%d'))" "$days")
+compile() {
+    out="$1"
+    shift
+    uv pip compile --universal --generate-hashes --exclude-newer "$cutoff" \
+        --no-header "$@" -o "$out"
+    {
+        echo "# Made by scripts/lock.sh with uv: $* (releases up to $cutoff)."
+        echo "# Install with: python -m pip install --require-hashes -r $out"
+        cat "$out"
+    } >"$out.tmp"
+    mv "$out.tmp" "$out"
+}
+# The docs site: the runtime dependencies, the docs group and Django 5.2,
+# on Python 3.13 or newer (Sphinx 9.2 needs it).
+compile .github/locks/docs.txt pyproject.toml --group docs \
+    -c .github/locks/docs-constraints.in --python-version 3.13
+# The build tools, on the oldest Python CI and the release use.
+compile .github/locks/build-tools.txt .github/locks/build-tools.in \
+    --python-version 3.12
