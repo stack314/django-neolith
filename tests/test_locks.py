@@ -151,3 +151,21 @@ def test_every_pip_install_that_builds_what_we_publish_is_hash_checked(
         assert "--require-hashes -r .github/" in line or (
             "--no-deps" in line and "--no-build-isolation" in line
         ), line
+
+
+@pytest.mark.parametrize(
+    "path",
+    [".github/workflows/ci.yml", ".github/workflows/release.yml", "docs/releasing.md"],
+)
+def test_every_build_runs_without_isolation(path: str) -> None:
+    """Without --no-isolation, build installs the backend again from the index,
+    unpinned and unhashed."""
+    text = "\n".join(
+        line
+        for line in (REPO / path).read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("#")
+    )
+    builds = re.findall(r"-m build\b[^\n]*", text)
+    assert builds
+    for build in builds:
+        assert "--no-isolation" in build, build

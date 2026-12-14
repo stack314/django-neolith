@@ -204,11 +204,10 @@ Run every check on the tip of the release branch after the version pull request 
   Expected: `Successfully built django_neolith-<VERSION>.tar.gz and django_neolith-<VERSION>-py3-none-any.whl`, then `sdist: django_neolith-<VERSION>.tar.gz carries the <N> tracked files`, then `PASSED` for both files. For a Markdown README, `twine check` only confirms a description is present; it does not render it.
 - [ ] Render the README as PyPI will, and read it. It cannot be changed on PyPI after upload.
   ```
-  "$WORK/build/bin/python" -m pip install -c .github/release-constraints.txt "readme-renderer[md]"
   "$WORK/build/bin/python" -m readme_renderer README.md -o "$WORK/readme.html"
   grep -o '<strong>Status:[^<]*' "$WORK/readme.html"
   ```
-  Expected: `<strong>Status: <status> (<VERSION>)`. Then open `$WORK/readme.html` in a browser and read it through. Without the `[md]` extra, the renderer warns and writes no file.
+  Expected: `<strong>Status: <status> (<VERSION>)`. Then open `$WORK/readme.html` in a browser and read it through. The build-tools lock carries the `[md]` extra the renderer needs for Markdown.
 - [ ] Read the wheel's metadata.
   ```
   "$PY_FLOOR" - "$WORK"/dist/*.whl "${VERSION}" <<'PY'

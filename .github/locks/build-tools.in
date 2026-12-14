@@ -5,3 +5,5 @@ pip
 build
 twine
 hatchling
+# The README render in docs/releasing.md.
+readme-renderer[md]
