@@ -81,7 +81,9 @@ def test_the_docs_lock_satisfies_the_docs_group_and_what_it_imports() -> None:
     constraint without ``scripts/lock.sh`` fails here."""
     pyproject = _pyproject()
     constraint = (LOCKS / "docs-constraints.in").read_text(encoding="utf-8")
+    extra = (LOCKS / "docs.in").read_text(encoding="utf-8")
     texts = [
+        *(line for line in extra.splitlines() if not line.startswith("#")),
         *pyproject["project"]["dependencies"],
         *pyproject["dependency-groups"]["docs"],
         *(line for line in constraint.splitlines() if not line.startswith("#")),
@@ -94,6 +96,7 @@ def test_the_docs_lock_holds_nothing_the_docs_do_not_need() -> None:
     """Dropping a docs requirement without refreshing the lock leaves a stale
     package: every locked name must be reachable, so the lock is minimal."""
     roots = {"django", "pydantic", "sphinx", "myst-parser", "pydata-sphinx-theme"}
+    roots |= {"hatchling"}
     locked, _ = _locked(LOCKS / "docs.txt")
     assert roots <= set(locked)
     # uv writes "# via <package>" under each entry that something requires.
@@ -120,6 +123,7 @@ def test_the_build_lock_has_the_tools_and_a_backend_pyproject_accepts() -> None:
 @pytest.mark.parametrize(
     "path",
     [
+        ".github/workflows/ci.yml",
         ".github/workflows/release.yml",
         "scripts/workers_build.sh",
     ],
@@ -129,16 +133,21 @@ def test_every_pip_install_that_builds_what_we_publish_is_hash_checked(
 ) -> None:
     """The release workflow and the docs build install from a lock, or install
     the project alone. The CI test and lint jobs stay ranged on purpose."""
+    ranged = ("--group dev", "--group test", "--upgrade pip")
     text = "\n".join(
         line
         for line in (REPO / path).read_text(encoding="utf-8").splitlines()
         if not line.lstrip().startswith("#")
     )
     # The smoke test installs the built wheel with a ranged Django, as a user
-    # does; that is the one install here that stays ranged.
-    lines = [m[0] for m in PIP_INSTALL.finditer(text) if ".whl" not in m[0]]
+    # does, and the lint and test jobs install the dev and test groups ranged.
+    lines = [
+        m[0]
+        for m in PIP_INSTALL.finditer(text)
+        if ".whl" not in m[0] and not any(r in m[0] for r in ranged)
+    ]
     assert lines
     for line in lines:
-        assert "--require-hashes -r .github/locks/" in line or (
+        assert "--require-hashes -r .github/" in line or (
             "--no-deps" in line and "--no-build-isolation" in line
         ), line

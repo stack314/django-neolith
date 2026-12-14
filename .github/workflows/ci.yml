@@ -77,7 +77,6 @@ jobs:
           DOCS_PYTHON: ${{ steps.docs-python.outputs.python-path }}
         run: |
           "$DOCS_PYTHON" -m venv "$RUNNER_TEMP/docs"
-          "$RUNNER_TEMP/docs/bin/python" -m pip install --require-hashes -r .github/locks/build-tools.txt
           "$RUNNER_TEMP/docs/bin/python" -m pip install --require-hashes -r .github/locks/docs.txt
           "$RUNNER_TEMP/docs/bin/python" -m pip install --no-deps --no-build-isolation .
           "$RUNNER_TEMP/docs/bin/python" scripts/docs.py publish --out "$RUNNER_TEMP/site"

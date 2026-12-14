@@ -1,4 +1,4 @@
-# Made by scripts/lock.sh with uv: .github/locks/build-tools.in --python-version 3.12 (releases up to 2026-12-07T02:55:31Z).
+# Made by scripts/lock.sh with uv: .github/locks/build-tools.in --python-version 3.12 (releases up to 2026-12-07).
 # Install with: python -m pip install --require-hashes -r .github/locks/build-tools.txt
 build==1.6.1 \
     --hash=sha256:51cc11666391ab6f092070437ac747002ff46f3e4113a3622177ee6b488bfc53 \

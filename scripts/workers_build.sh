@@ -11,7 +11,6 @@ set -eu
 python="${PYTHON:-python}"
 "$python" --version
 "$python" -m venv build/docs-venv
-build/docs-venv/bin/python -m pip install --require-hashes -r .github/locks/build-tools.txt
 build/docs-venv/bin/python -m pip install --require-hashes -r .github/locks/docs.txt
 build/docs-venv/bin/python -m pip install --no-deps --no-build-isolation .
 build/docs-venv/bin/python scripts/docs.py publish
