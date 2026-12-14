@@ -1,0 +1,11 @@
+# The tools the workflow lint (scripts/workflow_lint.py) runs on, at exact
+# versions with the hash of each wheel CI installs (CPython 3.12, x86-64 and
+# arm64 Linux; zizmor ships one wheel per architecture). Neither has
+# dependencies. Installed with --require-hashes; the workflows group in
+# pyproject.toml names the same versions, and the script checks they agree.
+zizmor==1.33.1 \
+    --hash=sha256:49eb92a95347e7da58c3123e4d5b297dbb6fe8ecc328e9db68df14c08e25e151 \
+    --hash=sha256:0927b0f2f86d67a98444ae7fe2529963e29ffc3acff73e588f479f33361c926c
+pyyaml==6.0.4 \
+    --hash=sha256:93bfb2459195406a518e2f487a9bbf01df240175f31e06f5a252ac6734c7bbf0 \
+    --hash=sha256:45e37dd647db9d67b757444c74060c064ace5fdaa08f42bf4fda3812275d423e

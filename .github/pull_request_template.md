@@ -43,5 +43,5 @@ Reviewers look in this order.
 
 - [ ] **Decisions and specification (D, P):** fits the recorded decisions, or includes a new record. New or changed requirements carry IDs and are listed in the spec trace (P5, P6).
 - [ ] **Correctness and tests (K, T):** behaviour changes ship with tests, and deprecation warnings are errors.
-- [ ] **Writing and privacy (W, X):** one name per concept (W1), and no private references or session trailers (X1).
+- [ ] **Writing and privacy (W, X):** one name per concept (W1), and nothing private or environment-specific (X1).
 - [ ] **Hygiene (G):** branch is `<type>/<short-name>` (G1), one logical change (G3).

@@ -56,10 +56,13 @@ Changelog = "https://github.com/stack314/django-neolith/blob/main/CHANGELOG.md"
 # and only where it ships wheels, CPython 3.11 to 3.15.
 test = [
     "pytest>=8.4",
+    # The workflow lint reads the workflows with it (scripts/workflow_lint.py).
+    "pyyaml==6.0.4",
     "pytest-django>=4.11",
     "packaging>=25",
     "markdown-it-py==4.2.0",
-    "hypothesis>=6.170",
+    # hypothesis 6.172 removed conjecture.utils.many, which hypothesis-jsonschema 0.23.2 (the newest) calls.
+    "hypothesis>=6.170,<6.172",
     "hypothesis-jsonschema>=0.23.2",
     "jsonschema>=4.26",
     # The property test checks "date" and "date-time" formats; jsonschema needs
@@ -80,7 +83,16 @@ docs = [
     "pydata-sphinx-theme==0.24.0; python_version >= '3.13'",
     "markdown-it-py==4.2.0",
 ]
-lint = ["ruff>=0.14", "mypy>=1.18", "django-stubs>=5.2", "types-jsonschema>=4.26"]
+# django-stubs 6.1.3 types ASGIHandler with asgiref's scope and OutputWrapper apart from TextIOBase; older stubs reject the code that fits it.
+lint = ["ruff>=0.14", "mypy>=1.18", "django-stubs>=6.1.3", "types-jsonschema>=4.26", "types-PyYAML>=6"]
+# scripts/workflow_lint.py lints .github/workflows with zizmor and reads the
+# files with PyYAML. CI installs both from .github/workflow-lint-requirements.txt,
+# which adds the hash of each wheel; both name the same versions, and the script
+# checks that they agree.
+workflows = ["zizmor==1.33.1", "pyyaml==6.0.4"]
+# scripts/lock.sh makes the hashed requirements files in .github/locks with
+# uv, pinned exactly here so a refresh does not depend on the tool's drift.
+lock = ["uv==0.13.14"]
 dev = [{ include-group = "test" }, { include-group = "lint" }]
 
 [tool.hatch.version]

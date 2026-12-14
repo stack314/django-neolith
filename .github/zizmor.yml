@@ -1,0 +1,7 @@
+# zizmor configuration (scripts/workflow_lint.py runs it in CI).
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        # Every action is pinned to a full commit SHA, whoever publishes it.
+        "*": hash-pin

@@ -685,6 +685,29 @@ class Contract:
         return f"<Contract {self.identity}>"
 
 
+def _record(declaration: type, identity: str, spec: Contract) -> None:
+    """Set the contract on its declaration, or reject the contract (CON-53).
+
+    Setting it runs code of the declaration's metaclass, which can raise or
+    drop the write; either is reported with the contract and the cause.
+    """
+    try:
+        setattr(declaration, _CONTRACT_ATTR, spec)
+    except Exception as error:
+        raise ContractDefinitionError(
+            f"contract {identity}: neolith sets {_CONTRACT_ATTR} on "
+            f"{_naming.qualname(declaration)}, and setting it raised "
+            f"{_naming.cause(error)}; the declaration's metaclass must let "
+            "neolith set it"
+        ) from error
+    if _naming.entry(_naming.namespace(declaration), _CONTRACT_ATTR) is not spec:
+        raise ContractDefinitionError(
+            f"contract {identity}: neolith sets {_CONTRACT_ATTR} on "
+            f"{_naming.qualname(declaration)}, and the class does not keep it; "
+            "the declaration's metaclass must let neolith set it"
+        )
+
+
 def contract[T](identity: str, /) -> Callable[[type[T]], type[T]]:
     """Mark a ``typing.Protocol`` class as the declaration of a contract.
 
@@ -809,13 +832,10 @@ def contract[T](identity: str, /) -> Callable[[type[T]], type[T]]:
             "actions": described,
             "$defs": portable.defs,
         }
-        setattr(
-            declaration,
-            _CONTRACT_ATTR,
-            Contract(
-                identity, declaration, actions, description, codecs, portable.named
-            ),
+        spec = Contract(
+            identity, declaration, actions, description, codecs, portable.named
         )
+        _record(declaration, identity, spec)
         return declaration
 
     return decorate

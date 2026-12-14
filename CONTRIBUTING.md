@@ -73,6 +73,8 @@ python scripts/spec_trace.py --report spec-report.json
 
 `scripts/spec_trace.py` checks the requirement IDs in `spec/`, reads which requirements the passing tests cite from the report pytest wrote, and prints the trace (**P5**, **T5**). CI runs the same commands on Django 5.2 with Python 3.12 and on the newest supported pair, on x86-64 and arm64 ([ADR 0012](docs/adr/0012-supported-python-and-django-versions.md)). To try another Django locally, add it to the install line, for example `"Django~=5.2.0"`.
 
+The test matrix and the `dev` group install from version ranges on purpose: a library keeps testing against current releases of its dependencies. The installs that build what we publish (the docs site, the sdist and the wheel) come from hashed locks in `.github/locks`, refreshed with `scripts/lock.sh` (the `lock` group), and `tests/test_locks.py` fails when the docs group and its lock disagree.
+
 To build the documentation site and check it against the site's rules ([ADR 0024](docs/adr/0024-user-documentation-is-built-with-sphinx-from-this-repository.md)), you need Python 3.13 or newer:
 
 ```
@@ -80,7 +82,7 @@ python -m pip install -e . --group docs
 python scripts/docs.py check
 ```
 
-`python scripts/docs.py serve` builds the site and serves it at `http://127.0.0.1:8000/`. Until the repository is public, run the check before requesting review. `python scripts/docs.py publish` runs the check as a development build and adds the files the site serves at its root, in `build/docs/site/`; Cloudflare Workers Builds runs it through `scripts/workers_build.sh` and deploys it to `/neolith/dev/` on each push to `main`, with `wrangler.json`.
+`python scripts/docs.py serve` builds the site and serves it at `http://127.0.0.1:8000/`. Until the repository is public, run the check before requesting review. `python scripts/docs.py publish` runs the check as a development build, builds the newest release of each series from its sdist on PyPI (it needs the network), and adds the files the site serves at its root, in `build/docs/site/`; Cloudflare Workers Builds runs it through `scripts/workers_build.sh` and deploys it on each push to `main`, with `wrangler.json`: `dev/` from `main`, and `X.Y/` for each release series.
 
 ## Writing
 
@@ -95,7 +97,7 @@ These rules apply to documentation, docstrings, error messages, commit messages 
 
 ## Privacy
 
-- **X1.** Nothing committed or posted to this repository refers to private or environment-specific things: internal or chat links, session links, hostnames, machine or hardware names, personal file paths, or credentials. This includes commit trailers that carry such references, which must be removed before pushing. Ordinary trailers such as `Co-authored-by` are fine.
+- **X1.** Nothing committed or posted to this repository refers to private or environment-specific things: private or internal links, hostnames, machine or hardware names, personal file paths, or credentials. This includes commit trailers that carry such references, which must be removed before pushing. Ordinary trailers such as `Co-authored-by` are fine.
 
 ## Commits and pull requests
 

@@ -170,6 +170,8 @@ Decision record: [0008](../docs/adr/0008-typed-contract-errors-in-both-modes.md)
 
 **CON-17.** An implementation MUST reject a contract that does not meet CON-10, CON-11, CON-12, CON-13, CON-14, CON-15, CON-20, CON-22, CON-23, CON-24, CON-33 or CON-50, or whose records cannot ignore unknown fields as CON-6 and CON-7 require, before it serves the contract or calls any of its actions. The rejection names the contract, the action, the error kind where there is one and, for a type, the field.
 
+**CON-53.** An implementation that cannot record a contract on its declaration, because the declaration refuses it or does not keep it, MUST reject the contract as CON-17 does, before it serves the contract or calls any of its actions. The rejection names the contract and the cause.
+
 **CON-18.** A provider MUST implement every action of its contract, taking the action's request type and returning its reply type.
 
 **CON-19.** An implementation MUST reject a provider that does not meet CON-18 before it serves the contract.

@@ -32,7 +32,7 @@ from django.apps import apps as global_apps
 from django.conf import settings
 from django.core import checks
 from django.core.management import call_command
-from django.core.management.base import CommandError
+from django.core.management.base import CommandError, OutputWrapper
 from django.db import connections
 from django.db.migrations.executor import MigrationExecutor
 
@@ -89,7 +89,7 @@ def check() -> list[str]:
     return sorted(lines.union(refused()[0]))
 
 
-def migrate(out: TextIOBase, *, verbosity: int) -> None:
+def migrate(out: TextIOBase | OutputWrapper, *, verbosity: int) -> None:
     """Run the migrate step for the host Django holds.
 
     Raises:
@@ -190,7 +190,7 @@ def _state(label: str, alias: str) -> tuple[list[str], list[str]] | str:
     return pending, applied
 
 
-def _say(out: TextIOBase, verbosity: int) -> Callable[[str], None]:
+def _say(out: TextIOBase | OutputWrapper, verbosity: int) -> Callable[[str], None]:
     """Write one line of the step's own, unless ``verbosity`` is 0."""
 
     def say(line: str) -> None:

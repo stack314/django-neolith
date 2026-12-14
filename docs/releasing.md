@@ -128,7 +128,7 @@ If `PY_FLOOR` or `PY_NEWEST` is not installed, use the closest Python you have, 
     git log --format='%s' "v${PREVIOUS}..origin/${BRANCH}" | grep -E '^[a-z]+(\([^)]*\))?!:'
     ```
 - [ ] `README.md`. This file is also the description on PyPI.
-  - [ ] The status line: `**Status: alpha (<VERSION>). The API may change before 0.1.**`, with the right status word.
+  - [ ] The status line: `**Status: <status> (<VERSION>). The API may change before <for a pre-release, the release it leads to; otherwise 1.0>.**`, with the right status word.
   - [ ] The install line: `pip install --pre django-neolith` while the release is a pre-release. *Recommendation:* for a final release, decide whether `--pre` stays, since it also admits pre-release versions of the dependencies.
   - [ ] The *Features* list, its "Not yet in this version" line and the example describe only what this version contains, as the changelog lists it up to this version. Between releases, `main` keeps this README, so it must not describe unreleased API.
   - [ ] The specification's status in *Links* matches `spec/README.md`.
@@ -177,7 +177,7 @@ Run every check on the tip of the release branch after the version pull request 
     "$WORK/test-$DJANGO/bin/python" scripts/spec_trace.py --report "$WORK/spec-$DJANGO.json" | tail -1
   done
   ```
-  Expected: pytest reports no failures and no errors; two documentation tests are skipped, since the `docs` group is not installed. The trace ends with `0 problems`.
+  Expected: pytest reports no failures and no errors. Skipped: the tests of the `docs` group, since that group is not installed, and, on Python before 3.15, the lazy-import test in `tests/test_check_source.py`. The trace ends with `0 problems`.
 - [ ] Lint, formatting and types.
   ```
   "$PY_NEWEST" -m venv "$WORK/dev"
@@ -193,23 +193,21 @@ Run every check on the tip of the release branch after the version pull request 
   "$WORK/dev/bin/python" scripts/docs.py check
   ```
   Expected: `docs: every check passed (check)`.
-- [ ] Build the sdist and the wheel with the tools the release workflow pins, check that the sdist carries every tracked file, and check their metadata.
+- [ ] Build the sdist and the wheel with the tools the release workflow locks, check that the sdist carries every tracked file, and check their metadata.
   ```
   "$PY_FLOOR" -m venv "$WORK/build"
-  "$WORK/build/bin/python" -m pip install -c .github/release-constraints.txt pip build twine
-  PIP_CONSTRAINT="$PWD/.github/release-constraints.txt" \
-    "$WORK/build/bin/python" -m build --outdir "$WORK/dist"
+  "$WORK/build/bin/python" -m pip install --require-hashes -r .github/locks/build-tools.txt
+  "$WORK/build/bin/python" -m build --no-isolation --outdir "$WORK/dist"
   "$PY_FLOOR" scripts/sdist_check.py "$WORK"/dist/*.tar.gz
   "$WORK/build/bin/python" -m twine check --strict "$WORK"/dist/*
   ```
   Expected: `Successfully built django_neolith-<VERSION>.tar.gz and django_neolith-<VERSION>-py3-none-any.whl`, then `sdist: django_neolith-<VERSION>.tar.gz carries the <N> tracked files`, then `PASSED` for both files. For a Markdown README, `twine check` only confirms a description is present; it does not render it.
 - [ ] Render the README as PyPI will, and read it. It cannot be changed on PyPI after upload.
   ```
-  "$WORK/build/bin/python" -m pip install -c .github/release-constraints.txt "readme-renderer[md]"
   "$WORK/build/bin/python" -m readme_renderer README.md -o "$WORK/readme.html"
   grep -o '<strong>Status:[^<]*' "$WORK/readme.html"
   ```
-  Expected: `<strong>Status: alpha (<VERSION>). ...`. Then open `$WORK/readme.html` in a browser and read it through. Without the `[md]` extra, the renderer warns and writes no file.
+  Expected: `<strong>Status: <status> (<VERSION>)`. Then open `$WORK/readme.html` in a browser and read it through. The build-tools lock carries the `[md]` extra the renderer needs for Markdown.
 - [ ] Read the wheel's metadata.
   ```
   "$PY_FLOOR" - "$WORK"/dist/*.whl "${VERSION}" <<'PY'
@@ -443,11 +441,12 @@ If a job fails before *Publish to PyPI* runs, nothing was published. See [sectio
   done
   ```
   Expected: `pypi: v<VERSION>`, the supported Python versions and the supported Django versions. Until a final release exists, the version badge shows the newest pre-release.
-- [ ] The documentation site at https://docs.stack314.com/neolith/ shows the release. It is built outside this repository, from a copy of its documents, so it changes only when that copy is refreshed.
+- [ ] The documentation site at https://docs.stack314.com/neolith/ shows a final release. Each build of `main` publishes the newest final release of each series `X.Y` from its sdist on PyPI (`scripts/docs.py publish`), so the build that ran when the release pull request merged ran before the upload. Pre-releases are not published.
   ```
-  curl -sL https://docs.stack314.com/neolith/project/changelog/ | grep -cF "[${VERSION}]"
+  curl -sL https://docs.stack314.com/neolith/versions.json | grep -cF "\"version\": \"${VERSION}\""
+  curl -sL https://docs.stack314.com/neolith/latest/project/changelog/ | grep -cF "[${VERSION}]"
   ```
-  Expected: a count of at least 1. If it is 0, ask for the site to be refreshed where it is built.
+  Expected, for a final release: a count of at least 1 from each. If either is 0, ask for the site to be built again from `main` where it is built.
 
 ## 7. The landing page
 
@@ -616,6 +615,8 @@ Then repeat section 5. Do not open the `.dev` pull request until the release is 
 **A bad release reached PyPI.** Yank it; do not delete it. On https://pypi.org/manage/project/django-neolith/releases/, open the version's *Options*, choose *Yank*, and give the reason. pip then skips it unless it is pinned exactly. Release a fixed version through the whole runbook. *Recommendation:* mark the changelog heading `## [<VERSION>] - <date> [YANKED]` in the fixed release's version pull request, as Keep a Changelog suggests, and add the reason to the top of the GitHub Release's notes.
 
 **The tag is on the wrong commit.** If the release workflow refused it ("is not on main" or "does not match `__version__`"), nothing was published: delete the tag as above and tag the right commit. If the wrong commit was published, the tag stays where it is, since it records what was published; treat it as a bad release.
+
+**The docs site's publish step fails on a release series that built before.** A release's files are frozen, but what its build installs besides its own pins floats, so an upstream release (Sphinx, the theme, a dependency of `.`) can add a warning that its `-W` check refuses; `publish` then exits 1 and nothing deploys, `dev/` included. Read the series' lines in the build log (`release X.Y: ...`), find the upstream release that caused it, and add `docs/site/constraints/<X.Y>.txt` by a pull request into the open release branch (`publish` reads it from the tree it builds, so it takes effect when that branch reaches `main`; if `main` must deploy sooner, ship it by the hotfix below), a pip constraints file that holds that package at the last version that built (for example `sphinx<9`). `publish` gives it to that series' install as pip's `--constraint`, and to no other build; it pins what that install resolves, not the build requirements pip installs in isolation to build `.`. Check it with `python scripts/docs.py publish`.
 
 **A fix must ship while the open release branch holds work that is not ready.** Make a hotfix: a release of its own, on a second release branch made from `main` ([G8](../CONTRIBUTING.md#commits-and-pull-requests)). *Recommendation:* if the open release branch can be released as it stands, release it instead, since each pull request leaves it working.
 

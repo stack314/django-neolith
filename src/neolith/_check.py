@@ -57,6 +57,7 @@ from typing import Final, TextIO
 
 from django.apps import apps as global_apps
 from django.core import checks
+from django.core.management.base import OutputWrapper
 
 from neolith import _naming
 from neolith._context import UsageError
@@ -492,7 +493,7 @@ def place(path: str | None) -> str | None:
     return shown(os.path.relpath(whole, here) if inside else whole, sys.maxsize)
 
 
-def say(stream: TextIO | TextIOBase | None, line: str) -> None:
+def say(stream: TextIO | TextIOBase | OutputWrapper | None, line: str) -> None:
     """Write ``line`` to ``stream`` as ``neolith._server.say`` does, with
     each character the stream's encoding cannot write as its escape, so a
     line it cannot encode is printed rather than lost.
@@ -506,7 +507,7 @@ def say(stream: TextIO | TextIOBase | None, line: str) -> None:
     _server.say(stream, line)  # type: ignore[arg-type]
 
 
-def stream_writer(stream: TextIO | TextIOBase) -> Callable[[str], None]:
+def stream_writer(stream: TextIO | TextIOBase | OutputWrapper) -> Callable[[str], None]:
     """A ``write`` for ``command`` that prints each line to ``stream``."""
 
     def write(line: str) -> None:
