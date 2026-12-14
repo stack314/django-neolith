@@ -472,3 +472,137 @@ def test_a_relative_workflows_path_reports_each_problem_once(
     monkeypatch.chdir(tmp_path)
     problems = workflow_lint.explicit_problems(Path(".github/workflows"))
     assert len(problems) == 1
+
+
+def _local_action(root: Path, runs: str) -> None:
+    path = root / "tools" / "act"
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "action.yml").write_text(f"name: x\nruns:\n{runs}", encoding="utf-8")
+
+
+@pytest.mark.parametrize("prefix", ["./", "$/"])
+@pytest.mark.parametrize(
+    "runs",
+    [
+        "  using: node24\n  main: index.js\n",
+        "  using: node20\n  main: index.js\n",
+        "  using: docker\n  image: Dockerfile\n",
+        f"  using: docker\n  image: docker://alpine@sha256:{SHA}\n",
+        "  using: Composite\n  steps: []\n",
+    ],
+    ids=["node24", "node20", "dockerfile", "docker-image", "wrong-case"],
+)
+def test_the_release_refuses_a_local_action_that_is_not_composite(
+    tmp_path: Path, runs: str, prefix: str
+) -> None:
+    _local_action(tmp_path, runs)
+    text = _calls(f"{prefix}tools/act", "step")
+    problems = _check(tmp_path, text, name="release.yml")
+    assert any("composite" in p for p in problems)
+
+
+def test_the_release_reads_a_composite_local_action(tmp_path: Path) -> None:
+    _local_action(tmp_path, "  using: composite\n  steps: []\n")
+    text = _calls("./tools/act", "step")
+    assert _check(tmp_path, text, name="release.yml") == []
+
+
+def test_a_workflow_with_a_runs_key_is_refused(tmp_path: Path) -> None:
+    text = _job(f"runs-on: {HOSTED}\nsteps: []\n") + "runs: { using: node24 }\n"
+    assert any("composite" in p for p in _check(tmp_path, text, name="release.yml"))
+
+
+def _target(name: str, root: Path) -> str:
+    """A ``uses`` naming one kind of target, with the files it needs in ``root``."""
+    clean_workflow = _job(f"runs-on: {HOSTED}\nsteps: []\n")
+    bad_workflow = _job(
+        f"runs-on: {HOSTED}\nsteps:\n  - uses: actions/cache@{SHA[:40]}\n"
+    )
+    composite = (
+        "name: x\nruns:\n  using: composite\n  steps:\n    - uses: actions/cache@"
+        + SHA[:40]
+        + "\n"
+    )
+    files = {
+        "workflow-ok": (".github/workflows/b.yml", clean_workflow),
+        "workflow-bad": (".github/workflows/b.yml", bad_workflow),
+        "composite-bad": ("tools/act/action.yml", composite),
+        "js": ("tools/act/action.yml", "runs:\n  using: node24\n  main: i.js\n"),
+        "dockerfile": (
+            "tools/act/action.yml",
+            "runs:\n  using: docker\n  image: Dockerfile\n",
+        ),
+    }
+    if name in files:
+        path, text = files[name]
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(text, encoding="utf-8")
+    return {
+        "workflow-ok": "./.github/workflows/b.yml",
+        "workflow-bad": "$/.github/workflows/b.yml",
+        "composite-bad": "$/tools/act",
+        "js": "./tools/act",
+        "dockerfile": "$/tools/act",
+        "docker-image": "docker://alpine@sha256:" + SHA,
+        "remote-action": "owner/repo@" + SHA[:40],
+        "remote-action-path": "owner/repo/sub@" + SHA[:40],
+        "remote-workflow": "owner/repo/.github/workflows/w.yml@" + SHA[:40],
+    }[name]
+
+
+# Every target a `uses` can name, and whether the release rules read it
+# (a local workflow or composite action) or refuse it (anything else).
+TARGETS = {
+    "workflow-ok": True,
+    "workflow-bad": False,
+    "composite-bad": False,
+    "js": False,
+    "dockerfile": False,
+    "docker-image": False,
+    "remote-action": False,
+    "remote-action-path": False,
+    "remote-workflow": False,
+}
+
+
+# A workflow is called by a job, an action by a step.
+LEVEL = {name: "job" if "workflow" in name else "step" for name in TARGETS}
+
+
+@pytest.mark.parametrize("name", sorted(TARGETS))
+def test_every_target_of_a_uses_is_read_or_refused(tmp_path: Path, name: str) -> None:
+    text = _calls(_target(name, tmp_path), LEVEL[name])
+    problems = _check(tmp_path, text, name="release.yml")
+    assert (problems == []) is TARGETS[name]
+
+
+@pytest.mark.parametrize("key", ["Uses", "USES", "With", "Runs-On", "Jobs"])
+def test_a_key_the_rules_read_must_be_lowercase(tmp_path: Path, key: str) -> None:
+    text = f"on: push\njobs:\n  a:\n    runs-on: {HOSTED}\n    steps: []\n"
+    text = text.replace("jobs:", f"{key}:") if key == "Jobs" else text
+    if key != "Jobs":
+        text = text.replace("steps: []", f"{key}: x")
+    problems = _check(tmp_path, text, name="release.yml")
+    assert any("must be written" in p for p in problems)
+
+
+def test_a_duplicate_key_is_refused(tmp_path: Path) -> None:
+    text = (
+        f"on: push\njobs:\n  a:\n    runs-on: {HOSTED}\n    steps: []\n    steps: []\n"
+    )
+    assert any("twice" in p for p in _check(tmp_path, text))
+
+
+def test_the_same_name_in_different_mappings_is_not_a_duplicate(
+    tmp_path: Path,
+) -> None:
+    job = f"    runs-on: {HOSTED}\n    steps: []\n"
+    text = f"on: push\njobs:\n  a:\n{job}  b:\n{job}"
+    assert _check(tmp_path, text) == []
+
+
+def test_keys_that_differ_only_in_case_are_a_duplicate(tmp_path: Path) -> None:
+    text = (
+        f"on: push\njobs:\n  a:\n    runs-on: {HOSTED}\n    Steps: []\n    steps: []\n"
+    )
+    assert any("twice" in p for p in _check(tmp_path, text))

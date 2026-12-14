@@ -4,10 +4,13 @@ zizmor covers the triggers (dangerous-triggers), the expression injection
 (template-injection) and the pinning (unpinned-uses, configured in
 .github/zizmor.yml). This script runs it, and adds three rules zizmor has no
 setting for: only named GitHub-hosted runners, container and service images
-pinned to a digest, and for the release workflow and every local workflow or
-action it calls ("./path" or "$/path"): no cache setting, and no action but
+pinned to a digest, and for the release workflow and the local ("./path" or
+"$/path") workflows and composite actions it calls: it allows only
 actions/checkout, actions/setup-python, actions/upload-artifact,
-actions/download-artifact and pypa/gh-action-pypi-publish. The rules read
+actions/download-artifact and pypa/gh-action-pypi-publish, refuses a local
+JavaScript or Docker action (its code cannot be read), and refuses any cache
+key under with:. A uses: target is read (a local workflow or composite action)
+or refused (every other kind). The rules read
 the parsed YAML, so every spelling of a file (quoted keys, flow style,
 anchors) is read the same way. zizmor runs on the whole repository, so a local
 action is audited wherever it lives. The script also checks that the versions
@@ -69,11 +72,52 @@ def image_problem(value: object) -> str | None:
     return f"image {image!r} is not pinned to a digest (name@sha256:...)"
 
 
+# The keys the rules read: GitHub may match their case loosely, so any other
+# casing is refused rather than guessed at.
+READ_KEYS = (
+    "jobs",
+    "steps",
+    "uses",
+    "with",
+    "runs",
+    "runs-on",
+    "container",
+    "services",
+    "image",
+    "using",
+)
+
+
+class _Loader(yaml.SafeLoader):
+    """A loader that records duplicate keys and odd-cased keys the rules read."""
+
+    def construct_mapping(
+        self, node: yaml.MappingNode, deep: bool = False
+    ) -> dict[Any, Any]:
+        seen: set[str] = set()
+        for key_node, _ in node.value:
+            key = str(key_node.value)
+            if key.lower() in seen:
+                self.problems.append(f"key {key!r} appears twice in a mapping")
+            seen.add(key.lower())
+            if key.lower() in READ_KEYS and key != key.lower():
+                self.problems.append(f"key {key!r} must be written {key.lower()!r}")
+        return super().construct_mapping(node, deep)
+
+    problems: list[str]
+
+
 def _load(path: Path) -> tuple[Any, list[str]]:
     try:
-        return yaml.safe_load(path.read_text(encoding="utf-8")), []
+        loader = _Loader(path.read_text(encoding="utf-8"))
+        loader.problems = []
+        try:
+            document = loader.get_single_data()
+        finally:
+            loader.dispose()
     except (yaml.YAMLError, OSError, UnicodeDecodeError) as error:
         return None, [f"{path.name}: cannot be read as YAML: {error}"]
+    return document, [f"{path.name}: {p}" for p in loader.problems]
 
 
 def _steps(document: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
@@ -169,6 +213,11 @@ def _local_file(reference: str, root: Path) -> list[Path] | None:
 def _release_problems(document: dict[str, Any], root: Path) -> list[str]:
     """What the release workflow, and what it calls, may use and set."""
     problems: list[str] = []
+    runs = document.get("runs")
+    if "runs" in document and not (
+        isinstance(runs, dict) and runs.get("using") == "composite"
+    ):
+        problems.append("runs: only a composite action can be read; refused")
     for where, uses in _uses(document):
         files = _local_file(uses, root)
         name = uses.lower().split("@")[0]
