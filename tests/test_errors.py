@@ -850,7 +850,7 @@ def test_action_marks_a_method_once(stack: list[Callable[[Any], Any]]) -> None:
 @pytest.mark.parametrize(
     "mark",
     [
-        action(errors={"Not A Kind!": int}),  # type: ignore[dict-item]
+        action(errors={"Not A Kind!": int}),  # type: ignore[dict-item, unused-ignore]
         action(errors={"out_of_stock": OutOfStock}),
         action(idempotent=True),
         action,
