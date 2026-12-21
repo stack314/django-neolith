@@ -13,25 +13,37 @@ import secrets
 import socket
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
+from typing import Any
 
 import django
 import pytest
 from django.core import mail
 from django.core.exceptions import ImproperlyConfigured
 from django.core.handlers.wsgi import WSGIHandler
-from django.http import HttpResponse
+from django.http import HttpRequest, HttpResponse
 from django.test import RequestFactory, override_settings
 from django.utils.log import log_response
 from django.views.debug import ExceptionReporter
 from hypothesis import given
 from hypothesis import strategies as st
 
-from neolith import _boot, _endpoint, _http, _openapi, _server, _token
+from neolith import (
+    CallContext,
+    _boot,
+    _caller,
+    _endpoint,
+    _http,
+    _openapi,
+    _server,
+    _token,
+)
 from neolith._connector import InProcess
 from neolith.callers import CallerBackend
 from neolith.middleware import RootMiddleware
+from tests.asgi_call import call_asgi
 from tests.endpoint_site import (
+    CLEAR,
     ENTRY,
     MODES,
     POST,
@@ -39,8 +51,10 @@ from tests.endpoint_site import (
     TRACE,
     TRACEPARENT,
     Books,
+    Entry,
     Fails,
     Ledger,
+    Receipt,
     Refuses,
     Served,
     Site,
@@ -279,6 +293,149 @@ def test_each_contract_response_is_logged_once_without_the_request(
         "refused at step 3: a contract action is called with POST"
         in lines[2].getMessage()
     )
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_response_that_is_returned_is_logged_as_sent(
+    site: Site, mode: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="neolith.calls")
+    call(mode, fields=[("traceparent", TRACEPARENT)])
+    (line,) = [r for r in caplog.records if r.name == "neolith.calls"]
+    assert line.getMessage() == f"ledger.v1, action 'post': 200 reply (trace {TRACE})"
+    assert line.__dict__["sent"] is True
+
+
+class _Lines(logging.Handler):
+    """Notes each record and sets ``written`` at the first."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+        self.written = threading.Event()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+        self.written.set()
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "line", "level"),
+    [
+        (POST, ENTRY, "200 reply", logging.INFO),
+        (CLEAR, ENTRY, "204 reply", logging.INFO),
+        (POST, b'{"amount":-3}', "422 overdrawn", logging.INFO),
+        (POST, b'{"amount":404}', "404 not_found", logging.WARNING),
+        (POST, b'{"amount":500}', "500 internal", logging.ERROR),
+    ],
+    ids=["reply", "empty", "declared", "standard", "internal"],
+)
+def test_under_asgi_a_response_the_caller_went_away_from_is_logged_as_not_sent(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    path: str,
+    body: bytes,
+    line: str,
+    level: int,
+) -> None:
+    """Django cancels the request when the caller disconnects, and the action
+    runs on in its thread: the response it ends with is never returned, so
+    its one line says it was not sent. The caller goes once the action has
+    started, and the action is held until the cancellation has passed out
+    of the endpoint.
+    """
+    started, released = threading.Event(), threading.Event()
+    freed: list[bool] = []
+    post, clear = Books.post, Books.clear
+
+    def hold() -> None:
+        started.set()
+        freed.append(released.wait(10))
+
+    def held_post(self: Books, request: Entry, ctx: CallContext) -> Receipt:
+        hold()
+        return post(self, request, ctx)
+
+    def held_clear(self: Books, request: Entry) -> None:
+        hold()
+        clear(self, request)
+
+    monkeypatch.setattr(Books, "post", held_post)
+    monkeypatch.setattr(Books, "clear", held_clear)
+    publish(monkeypatch)
+    lines = _Lines()
+    caplog.set_level(logging.INFO, logger="neolith.calls")
+    calls = logging.getLogger("neolith.calls")
+    sent: list[Mapping[str, Any]] = []
+    answer = _endpoint.aanswer
+
+    async def cancelled(
+        request: HttpRequest,
+        endpoints: _endpoint.Endpoints,
+        backends: Sequence[_caller.Built],
+    ) -> HttpResponse:
+        try:
+            return await answer(request, endpoints, backends)
+        except asyncio.CancelledError:
+            released.set()
+            raise
+
+    monkeypatch.setattr(_endpoint, "aanswer", cancelled)
+
+    async def run() -> None:
+        received = False
+
+        async def receive() -> dict[str, Any]:
+            nonlocal received
+            if not received:
+                received = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            await asyncio.to_thread(started.wait, 10)
+            return {"type": "http.disconnect"}
+
+        async def send(message: Mapping[str, Any]) -> None:
+            sent.append(message)
+
+        fields = [
+            (b"host", b"testserver"),
+            (b"authorization", token().encode()),
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode()),
+            (b"traceparent", TRACEPARENT.encode()),
+        ]
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": b"",
+            "root_path": "",
+            "headers": fields,
+            "client": ("127.0.0.1", 50000),
+            "server": ("testserver", 80),
+        }
+        await call_asgi(scope, receive, send)
+
+    calls.addHandler(lines)
+    try:
+        asyncio.run(run())
+        assert lines.written.wait(10)
+    finally:
+        released.set()
+        calls.removeHandler(lines)
+    assert freed == [True]
+    assert sent == []
+    (record,) = lines.records
+    action = "clear" if path == CLEAR else "post"
+    assert record.getMessage() == (
+        f"ledger.v1, action {action!r}: {line}, not sent: the request was "
+        f"cancelled (trace {TRACE})"
+    )
+    assert record.levelno == level
+    assert record.__dict__["sent"] is False
 
 
 class _OnLoop(logging.Handler):

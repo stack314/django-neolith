@@ -29,6 +29,7 @@ line with the request; ``internal``'s cause is logged on ``django.neolith``.
 Each message names the rule and never a value that arrived.
 """
 
+import asyncio
 import contextlib
 import functools
 import json
@@ -361,6 +362,10 @@ async def aanswer(
     and the rest, the response's log line included whatever the outcome,
     runs through ``sync_to_async`` on the request's own thread, as Django
     runs a sync view (ADR 0011 Decision 6).
+
+    When the request is cancelled while that thread runs, as Django's ASGI
+    handler cancels it when the caller disconnects, the thread runs on and
+    its line says the response was not sent, since nothing returns it.
     """
     arrived = _context.now()
     _protect(request)
@@ -378,7 +383,11 @@ async def aanswer(
         finish = functools.partial(call.admitted, caller)
     # Every outcome is logged, and may be mailed, so none is finished on the
     # event loop, where a slow log handler would hold every other request.
-    return await sync_to_async(finish, thread_sensitive=True)()
+    try:
+        return await sync_to_async(finish, thread_sensitive=True)()
+    except asyncio.CancelledError:
+        call.abandon()
+        raise
 
 
 class _Refused(Exception):
@@ -396,7 +405,7 @@ class _Refused(Exception):
 class _Call:
     """One call on a contract path, from its arrival to its response."""
 
-    __slots__ = ("_arrived", "_request", "_route", "_step", "_trace")
+    __slots__ = ("_abandoned", "_arrived", "_request", "_route", "_step", "_trace")
 
     def __init__(self, request: HttpRequest, route: Route, arrived: float) -> None:
         self._request = request
@@ -405,6 +414,13 @@ class _Call:
         # Until traceparent is read, a fresh identifier, made when needed.
         self._trace: str | None = None
         self._step = 1
+        self._abandoned = False
+
+    def abandon(self) -> None:
+        """Note that the request was cancelled, so the response this call
+        finishes on its thread is never returned, and is not sent.
+        """
+        self._abandoned = True
 
     @property
     def trace_id(self) -> str:
@@ -543,6 +559,10 @@ class _Call:
     ) -> HttpResponse:
         """Log the response's one line on ``neolith.calls`` and mark it
         logged, so Django's ``log_response`` skips it (ADR 0011 Decision 5).
+        A response finished after its request was cancelled is never
+        returned, and its line says it was not sent. That is decided as the
+        line is written: a cancellation that lands later, while a handler
+        runs or Django sends the response, is not seen.
         """
         if kind is None or kind not in _openapi.KIND_STATUS:
             level = logging.INFO
@@ -551,14 +571,17 @@ class _Call:
         else:
             level = logging.WARNING
         route = self._route
+        # Read once: the request can be cancelled at any moment from the loop.
+        sent = not self._abandoned
         with contextlib.suppress(Exception):
             _calls.log(
                 level,
-                "%s, action %r: %d %s (trace %s)%s",
+                "%s, action %r: %d %s%s (trace %s)%s",
                 route.identity,
                 route.action.name,
                 response.status_code,
                 kind or "reply",
+                "" if sent else ", not sent: the request was cancelled",
                 self.trace_id,
                 detail,
                 extra={
@@ -567,6 +590,7 @@ class _Call:
                     "status_code": response.status_code,
                     "kind": kind,
                     "trace_id": self.trace_id,
+                    "sent": sent,
                 },
             )
         # Private to Django, with one meaning in 5.2 and 6.1 (utils/log.py,
