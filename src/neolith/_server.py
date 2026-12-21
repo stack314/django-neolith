@@ -15,6 +15,10 @@ request with a header line that is not a field, after which the standard
 library's parser reads no more fields; that is the only defect the parser
 records that is refused.
 
+**Header values.** Each field's value is handed to Django with only OWS
+removed from either end (spec 03, HTTP-21), where Django's server would
+strip every Unicode whitespace character there.
+
 **Which requests are in flight.** One lock holds the state of each open
 connection: idle, or busy with a request. A request is in flight from the
 moment its request line is read until the request handler returns, which is
@@ -70,6 +74,11 @@ _SHOWN: Final = 200
 # The header fields a request may hold only once: wsgiref keeps the first of
 # each, so a second one would be read as nothing at all.
 _SINGLE_FIELDS: Final = ("Content-Type", "Content-Length")
+# What is trimmed from either end of a header field's value: OWS, which is SP
+# and HTAB (RFC 9110, section 5.6.3), and the line ends of a field folded onto
+# lines that hold only whitespace, which Python's parser keeps and RFC 9112,
+# section 5.2, reads as SP.
+_TRIMMED: Final = " \t\r\n"
 
 
 def drain_bound(deadline: float | None) -> float:
@@ -248,6 +257,28 @@ class _Handler(WSGIRequestHandler):
             )
             return False
         return found
+
+    def get_environ(self) -> dict[str, str]:
+        # wsgiref sets an HTTP_ variable for each field with its value
+        # trimmed by str.strip(), which also removes every other Unicode
+        # whitespace character the Latin-1 text holds at either end, such as
+        # U+00A0, U+0085 and U+001C to U+001F (wsgiref/simple_server.py,
+        # Python 3.13). So the HTTP_ variables are set again here, by the
+        # same rules, with only OWS trimmed (spec 03, HTTP-21). The variables
+        # the server sets itself hold no HTTP_ one, so each here is a field's.
+        environ: dict[str, str] = super().get_environ()
+        for key in [key for key in environ if key.startswith("HTTP_")]:
+            del environ[key]
+        for name, value in self.headers.items():
+            key = name.replace("-", "_").upper()
+            if key in environ:
+                continue
+            trimmed = value.strip(_TRIMMED)
+            if f"HTTP_{key}" in environ:
+                environ[f"HTTP_{key}"] += f",{trimmed}"
+            else:
+                environ[f"HTTP_{key}"] = trimmed
+        return environ
 
     def handle_one_request(self) -> None:
         try:

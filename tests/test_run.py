@@ -28,7 +28,8 @@ from typing import IO, Any
 
 import pytest
 from django.core.exceptions import ImproperlyConfigured
-from hypothesis import given
+from django.core.servers.basehttp import ThreadedWSGIServer, WSGIRequestHandler
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from neolith import _checks, _cli, _server
@@ -1181,6 +1182,149 @@ def test_a_connection_is_served_without_nagle_s_delay() -> None:
         server.shutdown()
         server.server_close()
         thread.join(10)
+
+
+class _Recorder:
+    """A server that answers every request and keeps the environ it handed
+    its app.
+    """
+
+    def __init__(self, server: ThreadedWSGIServer) -> None:
+        self.server = server
+        self.seen: queue.Queue[dict[str, Any]] = queue.Queue()
+        server.set_app(self._app)
+        self.thread = threading.Thread(target=server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def _app(
+        self, environ: dict[str, Any], start: Callable[..., object]
+    ) -> list[bytes]:
+        self.seen.put(environ)
+        return _answer(environ, start)
+
+    def environ(self, *fields: str) -> dict[str, str]:
+        """The CGI variables the app is handed for a GET with the field
+        lines, each sent as written in Latin-1.
+        """
+        head = "".join(f"{field}\r\n" for field in ("GET / HTTP/1.1", *fields))
+        port = self.server.server_address[1]
+        with socket.create_connection(("127.0.0.1", port), timeout=_WAIT) as sock:
+            sock.sendall(f"{head}\r\n".encode("latin-1"))
+            assert response(sock)[0] == 200
+        environ = self.seen.get(timeout=_WAIT)
+        return {
+            key: value
+            for key, value in environ.items()
+            if not key.startswith("wsgi.") and key != "SERVER_PORT"
+        }
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(10)
+
+
+@pytest.fixture(scope="module")
+def recorders() -> Iterator[tuple[_Recorder, _Recorder]]:
+    """The host's server, and Django's development server it is built on."""
+    host = _Recorder(_server.listen("127.0.0.1", 0, ipv6=False))
+    django = _Recorder(ThreadedWSGIServer(("127.0.0.1", 0), WSGIRequestHandler))
+    try:
+        yield host, django
+    finally:
+        host.close()
+        django.close()
+
+
+# Each character str.strip() removes that HTTP does not count as whitespace.
+_NOT_OWS = [c for c in map(chr, range(256)) if c.isspace() and c not in " \t\r\n"]
+
+
+@pytest.mark.spec("HTTP-21")
+@pytest.mark.parametrize("other", ["\xa0", "\x85", "\x1f"])
+def test_the_host_trims_a_field_value_of_sp_and_htab_only(
+    recorders: tuple[_Recorder, _Recorder], other: str
+) -> None:
+    # Python's server strips every Unicode whitespace character from each
+    # end of a value, so a value that ends in one read as if it held none.
+    host, _ = recorders
+    environ = host.environ(
+        f"Neolith-Timeout: \t1000{other} \t",
+        f'Idempotency-Key: {other}"k"',
+    )
+    assert environ["HTTP_NEOLITH_TIMEOUT"] == f"1000{other}"
+    assert environ["HTTP_IDEMPOTENCY_KEY"] == f'{other}"k"'
+
+
+@pytest.mark.spec("HTTP-21")
+@given(
+    value=st.text(
+        st.sampled_from([" ", "\t", *_NOT_OWS])
+        | st.characters(codec="latin-1", exclude_characters="\r\n"),
+        max_size=12,
+    )
+)
+@settings(max_examples=60, deadline=None)
+def test_every_field_value_reaches_the_app_with_only_ows_trimmed(
+    recorders: tuple[_Recorder, _Recorder], value: str
+) -> None:
+    host, _ = recorders
+    assert host.environ(f"X-Probe: {value}")["HTTP_X_PROBE"] == value.strip(" \t")
+
+
+@pytest.mark.parametrize(
+    ("lines", "read"),
+    [
+        # A field folded onto lines that hold only whitespace: RFC 9112,
+        # section 5.2, reads a fold as SP, and Python's parser keeps it.
+        (["X-Probe: a", " ", "\t"], "a"),
+        (["X-Probe: a", " b"], "a\r\n b"),
+        (["X-Probe: a\xa0 ", "x-probe: \tb\x85"], "a\xa0,b\x85"),
+    ],
+)
+def test_the_host_trims_a_folded_or_repeated_field_s_ends(
+    recorders: tuple[_Recorder, _Recorder], lines: list[str], read: str
+) -> None:
+    host, _ = recorders
+    assert host.environ(*lines)["HTTP_X_PROBE"] == read
+
+
+@given(
+    fields=st.lists(
+        st.tuples(
+            st.sampled_from(
+                [
+                    "X-Probe",
+                    "x-probe",
+                    "Http-X-Probe",
+                    "X_Probe",
+                    "Path-Info",
+                    "Request-Method",
+                    "Content-Type",
+                ]
+            ),
+            st.text(
+                st.characters(codec="latin-1", exclude_characters="\r\n").filter(
+                    lambda c: not c.isspace()
+                )
+                | st.sampled_from(" \t"),
+                max_size=8,
+            ),
+        ),
+        max_size=5,
+    )
+)
+@settings(max_examples=60, deadline=None)
+def test_the_host_sets_each_cgi_variable_as_django_s_server_does(
+    recorders: tuple[_Recorder, _Recorder], fields: list[tuple[str, str]]
+) -> None:
+    # Where the two trims agree, which variable each field sets, a repeated
+    # one joined, an underscore one dropped, is Django's server's own.
+    if sum(name == "Content-Type" for name, _ in fields) > 1:
+        fields = [field for field in fields if field[0] != "Content-Type"]
+    lines = [f"{name}: {value}" for name, value in fields]
+    host, django = recorders
+    assert host.environ(*lines) == django.environ(*lines)
 
 
 @pytest.mark.spec("APP-44")
