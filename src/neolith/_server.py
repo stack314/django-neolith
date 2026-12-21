@@ -23,12 +23,14 @@ them, OWS at the end included.
 
 **Connections.** Each response after which the server closes the
 connection says ``Connection: close``: one to a request whose
-``Connection`` holds ``close``, or to HTTP/1.0; one whose
-``Content-Length`` is missing or not digits; a 1xx, which is never a final
-answer; one that leaves more than 256 KiB of its request body unread, or
-a body of unknown length: under a ``Transfer-Encoding``, which Django's
-server does not decode, or a ``Content-Length`` that is not digits; and
-one that ends while Drain runs. Three close it without saying so, since
+``Connection`` holds ``close``, or to HTTP/1.0 without
+``Connection: keep-alive``; one with content whose ``Content-Length`` is
+missing or is not one field of 1 to 19 digits (an answer to HEAD, a 204
+and a 304 have no content); a 1xx, which is never a final answer; one
+that leaves more than 256 KiB of its request body unread, or a body of
+unknown length: under a ``Transfer-Encoding``, which Django's server does
+not decode, or a ``Content-Length`` that is not 1 to 19 digits; and one
+that ends while Drain runs. Three close it without saying so, since
 their head was sent: a response whose body is not the length it states,
 one the app ends by raising, and one that ends while Drain begins after its
 head was sent. A 204 or 304 keeps the connection, and a response with no
@@ -342,9 +344,9 @@ class _ServerHandler(ServerHandler):
     def _unread(self) -> int | None:
         """The bytes left of the request body, or ``None`` when that is not
         known: under a ``Transfer-Encoding``, which Django's server does not
-        decode, or a ``Content-Length`` that is not digits, which Django's
-        server reads with ``int()``, so that ``-1`` reads nothing and
-        ``0x5`` fails to 0.
+        decode, or a ``Content-Length`` that is not 1 to 19 digits, which
+        Django's server reads with ``int()``, so that ``-1`` reads nothing
+        and ``0x5`` fails to 0.
         """
         fields = self.request_handler.headers
         if "Transfer-Encoding" in fields or (
@@ -383,10 +385,8 @@ class _ServerHandler(ServerHandler):
         # The client asked for the connection to close, or spoke HTTP/1.0
         # without asking to keep it (http.server's parse_request, which
         # reads only a Connection value that is exactly "close").
-        closing = (
-            handler.close_connection
-            or _closes(handler.headers.get_all("Connection", []))
-            or _closes(self.headers.get_all("Connection"))
+        closing = handler.close_connection or _closes(
+            handler.headers.get_all("Connection", [])
         )
         super().cleanup_headers()
         code = self._code()

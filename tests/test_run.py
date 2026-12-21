@@ -1255,7 +1255,8 @@ _OK = [("Content-Type", "text/plain"), ("Content-Length", "2")]
 
 def _post(length: int | str, body: bytes) -> bytes:
     head = f"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {length}\r\n\r\n"
-    return head.encode("ascii") + body
+    # Latin-1, as HTTP reads a field value's bytes (RFC 9110, section 5.5).
+    return head.encode("latin-1") + body
 
 
 @pytest.mark.parametrize(
@@ -1330,9 +1331,18 @@ def test_a_connection_the_server_closes_is_said_to_close(request_: bytes) -> Non
     assert _replies(received) == [(200, b"ok", "close")]
 
 
-@pytest.mark.parametrize("length", [None, "x", "+2", "2_"])
-def test_a_response_without_a_length_closes_its_connection(length: str | None) -> None:
-    headers = [] if length is None else [("Content-Length", length)]
+@pytest.mark.parametrize(
+    "headers",
+    [
+        [],
+        *([("Content-Length", text)] for text in ("x", "+2", "2_", "0" * 19 + "2")),
+        [("Content-Length", "2"), ("Content-Length", "2")],
+    ],
+    ids=["none", "x", "+2", "2_", "20 digits", "repeated"],
+)
+def test_a_response_without_a_length_closes_its_connection(
+    headers: list[tuple[str, str]],
+) -> None:
     with _host_serving(_replying("200 OK", headers, [b"o", b"k"])) as server:
         received = _conversation(server.server_address[1], _GET, _GET)
     assert received.count(b"HTTP/1.1 ") == 1
@@ -1365,19 +1375,61 @@ def test_a_response_that_fails_after_its_head_closes_its_connection() -> None:
     assert received.endswith(b"\r\n\r\nok")
 
 
-@pytest.mark.parametrize("length", [1, _server._DISCARDED])
+@pytest.mark.parametrize(
+    ("stated", "body"),
+    [
+        ("1", b"x"),
+        (str(256 * 1024), b"x" * (256 * 1024)),
+        # OWS around a field value is not part of it (RFC 9110, section 5.5).
+        ("5 ", b"hello"),
+        ("5\t", b"hello"),
+    ],
+    ids=["1", "256 KiB", "5 SP", "5 HTAB"],
+)
 def test_a_body_the_app_left_unread_is_discarded_and_the_connection_kept(
-    length: int,
+    stated: str, body: bytes
 ) -> None:
     refusing = _replying("401 Unauthorized", _OK, [b"no"])
     with _host_serving(refusing) as server:
         received = _conversation(
-            server.server_address[1], _post(length, b"x" * length), _GET, _LAST
+            server.server_address[1], _post(stated, body), _GET, _LAST
         )
     assert _replies(received) == [
         (401, b"no", None),
         (401, b"no", None),
         (401, b"no", "close"),
+    ]
+
+
+def _read_whole(body: IO[bytes]) -> int:
+    return len(body.read())
+
+
+def _read_by_line(body: IO[bytes]) -> int:
+    return sum(len(line) for line in iter(body.readline, b""))
+
+
+@pytest.mark.parametrize(
+    "reading", [_read_whole, _read_by_line], ids=["read", "readline"]
+)
+def test_a_body_the_app_read_leaves_its_connection_open(
+    reading: Callable[[IO[bytes]], int],
+) -> None:
+    # What the app read of the body is not waited for again: the next
+    # request on the connection is served.
+    def app(environ: dict[str, Any], start: Callable[..., object]) -> list[bytes]:
+        read = str(reading(environ["wsgi.input"])).encode("ascii")
+        start("200 OK", [("Content-Length", str(len(read)))])
+        return [read]
+
+    with _host_serving(app) as server:
+        received = _conversation(
+            server.server_address[1], _post(6, b"a\nb\nc\n"), _GET, _LAST
+        )
+    assert _replies(received) == [
+        (200, b"6", None),
+        (200, b"0", None),
+        (200, b"0", "close"),
     ]
 
 
@@ -1388,7 +1440,7 @@ def test_past_the_bound_an_unread_body_is_left_and_the_connection_closed() -> No
     with _host_serving(refusing) as server:
         client = connect(server.server_address[1])
         client.settimeout(10)
-        client.sendall(_post(_server._DISCARDED + 1, b"x" * 10))
+        client.sendall(_post(256 * 1024 + 1, b"x" * 10))
         assert response(client) == (401, b"no", "close")
         assert closed_by_server(client)
 
@@ -1398,9 +1450,13 @@ def test_past_the_bound_an_unread_body_is_left_and_the_connection_closed() -> No
     [
         b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n"
         b"5\r\nhello\r\n0\r\n\r\n",
-        *(_post(text, b"hello" + _GET) for text in ("-1", "+5", "0x5", "1_0", "5x")),
+        *(
+            _post(text, b"hello" + _GET)
+            for text in ("-1", "+5", "0x5", "1_0", "5x", "\xb2", "0" * 19 + "5")
+        ),
     ],
-    ids=["chunked", "-1", "+5", "0x5", "1_0", "5x"],
+    # The superscript two is a digit to str.isdigit(), but not to int().
+    ids=["chunked", "-1", "+5", "0x5", "1_0", "5x", "superscript 2", "20 digits"],
 )
 def test_a_body_of_unknown_length_closes_its_connection(request_: bytes) -> None:
     # Django's server reads no body under a Transfer-Encoding, and reads a
@@ -1417,32 +1473,35 @@ class _Body:
 
     def __init__(self, sent: int) -> None:
         self.left = sent
-        self.asked: list[int] = []
+        self.reads: list[tuple[int, int]] = []
 
     def read(self, size: int, /) -> bytes:
-        self.asked.append(size)
+        # A read that found the end is the last: the client sends no more.
+        assert not self.reads or self.reads[-1][1] > 0, "read after the end"
         piece = min(size, self.left)
+        self.reads.append((size, piece))
         self.left -= piece
         return b"x" * piece
 
 
-@given(
-    unread=st.integers(0, 3 * _server._DISCARDED),
-    short=st.integers(0, 2 * _server._PIECE),
-)
+@given(unread=st.integers(0, 768 * 1024), short=st.integers(0, 128 * 1024))
 def test_an_unread_body_is_discarded_in_pieces_up_to_the_bound(
     unread: int, short: int
 ) -> None:
     sent = max(unread - short, 0)
     body = _Body(sent)
     kept = _server._discard(body, unread)
-    assert all(0 < size <= _server._PIECE for size in body.asked)
-    assert sent - body.left <= min(unread, _server._DISCARDED)
+    # Each read asks for 64 KiB, or for what is left unread when that is less.
+    left = unread
+    for asked, got in body.reads:
+        assert asked == min(left, 64 * 1024)
+        left -= got
+    assert sent - body.left <= min(unread, 256 * 1024)
     # The connection is kept only when the whole body was read; a longer
     # one is not read at all.
-    assert kept is (unread <= _server._DISCARDED and sent == unread)
-    if unread > _server._DISCARDED:
-        assert body.asked == []
+    assert kept is (unread <= 256 * 1024 and sent == unread)
+    if unread > 256 * 1024:
+        assert body.reads == []
 
 
 @pytest.mark.spec("APP-41")
