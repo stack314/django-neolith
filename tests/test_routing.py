@@ -538,7 +538,7 @@ def test_one_transport_is_one_attempt_and_no_share(
 
 
 def test_a_routed_transport_must_take_connect_by() -> None:
-    with pytest.raises(TypeError, match="transport 1 takes no connect_by="):
+    with pytest.raises(TypeError, match="transport 1 takes no optional connect_by="):
         Connector(Desk, Fake(reply), Alone(reply))
 
 
@@ -576,13 +576,64 @@ class Positional:
         return reply(action)
 
 
+class KeywordOnly:
+    """A remote transport whose ``connect_by`` is keyword-only, with a default."""
+
+    receiver = Receiver.NETWORK
+    contract = DESK
+    origin = "http://o.test"
+
+    def __init__(self) -> None:
+        self.given: list[float | None] = []
+
+    def call(
+        self,
+        action: Action,
+        request: bytes,
+        context: Sent,
+        *,
+        connect_by: float | None = None,
+    ) -> bytes | None:
+        self.given.append(connect_by)
+        return reply(action)
+
+
+class Required:
+    """A remote transport whose ``connect_by`` has no default, so a call that
+    leaves it out, as one with no share does, cannot reach it."""
+
+    receiver = Receiver.NETWORK
+    contract = DESK
+
+    def call(
+        self,
+        action: Action,
+        request: bytes,
+        context: Sent,
+        *,
+        connect_by: float | None,
+    ) -> bytes | None:
+        return reply(action)
+
+
 def test_a_transport_that_takes_any_keyword_is_routed() -> None:
     assert run(Connector(Desk, Fake(UNAVAILABLE), Keywords()), timeout=8) == Answer(n=7)
 
 
+def test_a_transport_whose_connect_by_is_keyword_only_is_routed(clock: Clock) -> None:
+    first = KeywordOnly()
+    assert run(Connector(Desk, first, Fake(reply)), timeout=8) == Answer(n=7)
+    assert first.given == [clock.at + 4]
+
+
 def test_a_transport_whose_connect_by_is_positional_only_is_refused() -> None:
-    with pytest.raises(TypeError, match="transport 1 takes no connect_by="):
+    with pytest.raises(TypeError, match="transport 1 takes no optional connect_by="):
         Connector(Desk, Fake(reply), Positional())
+
+
+def test_a_transport_whose_connect_by_has_no_default_is_refused() -> None:
+    with pytest.raises(TypeError, match="transport 1 takes no optional connect_by="):
+        Connector(Desk, Fake(reply), Required())  # type: ignore[arg-type]
 
 
 def test_a_transport_is_listed_once() -> None:
@@ -626,11 +677,17 @@ def test_the_in_process_transport_takes_connect_by_and_ignores_it() -> None:
 def test_each_entry_reads_with_its_own_receiver() -> None:
     """An in-process provider's text is read with the validator alone, and a
     remote one's after the network receive check, in one order."""
+    first: Iterator[Outcome] = iter([lambda action: b'{"n":1,"n":2}', UNAVAILABLE])
+    local = Fake(lambda action: next(first)(action), "http://a.test")
+    local.receiver = Receiver.IN_PROCESS
     duplicated = Fake(lambda action: b'{"n":1,"n":2}', "http://b.test")
-    connector = Connector(Desk, Fake(UNAVAILABLE), duplicated)
+    connector = Connector(Desk, local, duplicated)
+    assert run(connector) == Answer(n=2)
+    assert duplicated.attempts == []
     outcome = run(connector)
     assert type(outcome) is ContractError
     assert outcome.kind == "internal"
+    assert len(duplicated.attempts) == 1
 
 
 # The log (ADR 0031 Decision 8)
