@@ -11,6 +11,11 @@ Neolith lets a Django app run inside a shared process or as its own service with
 - **Contracts** (spec 01). A contract and its actions are declared on a `Protocol` class and checked when the module is imported, with typed errors and the portable forms of ADR 0019.
 - **The call context** (ADR 0017). An implementation's action can read the principal, the trace, the deadline and the idempotency key of the call it serves.
 - **App declaration and the host's set-up** (spec 05). An app declares the contracts it provides and requires on its `NeolithAppConfig`. When Django loads the apps, the host resolves each required contract to a provider and checks each implementation, and `connect()` returns a connector to a contract by its identity.
+- **The HTTP transport** (spec 03). A connector sends a contract's calls to a provider that another host serves, with a token signed by the calling app's key. The host serves its own contract endpoints and an OpenAPI 3.1.2 document at `/.well-known/neolith/openapi.json`.
+- **`local-first` routing** (spec 02). A contract version with two or more providers tries them in order, and an idempotent call moves to the next on `unavailable`, within its one deadline.
+- **The conformance suite** (spec 06). Each contract case runs over the in-process and the HTTP transports, and both must give one outcome.
+- **One app alone** (spec 05). `neolith run <app>` boots apps from their declarations and serves them, and `neolith migrate <app>` applies each app's migrations to its own database.
+- **The boundary check** (ADR 0030). `neolith check`, or `manage.py checkapps`, reports before deployment what the hosted apps do across an app boundary, such as a relation to another app's model.
 
 The [changelog](project/changelog.md) lists every change, and the [roadmap](project/roadmap.md) lists the steps to 0.1.
 
