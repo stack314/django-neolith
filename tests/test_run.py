@@ -1253,24 +1253,54 @@ _LAST = b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
 _OK = [("Content-Type", "text/plain"), ("Content-Length", "2")]
 
 
-def _post(length: int, body: bytes) -> bytes:
+def _post(length: int | str, body: bytes) -> bytes:
     head = f"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {length}\r\n\r\n"
     return head.encode("ascii") + body
 
 
-@pytest.mark.parametrize("status", ["204 No Content", "304 Not Modified"])
-def test_a_response_with_no_body_keeps_its_connection(status: str) -> None:
+@pytest.mark.parametrize(
+    ("status", "headers"),
+    [
+        ("204 No Content", []),
+        ("204 No Content", [("Content-Length", "5")]),
+        ("304 Not Modified", []),
+    ],
+)
+def test_a_response_with_no_body_keeps_its_connection(
+    status: str, headers: list[tuple[str, str]]
+) -> None:
     # Such a response ends with its header section (RFC 9112, section 6.3),
     # so it needs no Content-Length to be framed; any bytes the app gives
     # for it are not sent, or the caller would read them as the next
     # response.
-    with _host_serving(_replying(status, [], [b"stray"])) as server:
+    with _host_serving(_replying(status, headers, [b"stray"])) as server:
         received = _conversation(server.server_address[1], _GET, _LAST)
     code = int(status[:3])
     assert _replies(received) == [(code, b"", None), (code, b"", "close")]
+    # Nor is a length stated for it (RFC 9110, section 8.6).
+    assert b"Content-Length" not in received
 
 
-@pytest.mark.parametrize("body", [[b""], [b"", b""]])
+def test_a_response_to_head_sends_no_body() -> None:
+    def app(
+        environ: dict[str, Any], start: Callable[..., Callable[[bytes], object]]
+    ) -> list[bytes]:
+        write = start("200 OK", [("Content-Length", "5")])
+        write(b"stray")
+        return []
+
+    head = b"HEAD / HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+    with _host_serving(app) as server:
+        received = _conversation(
+            server.server_address[1],
+            head + b"\r\n",
+            head + b"Connection: close\r\n\r\n",
+        )
+    assert received.count(b"HTTP/1.1 200 OK\r\n") == 2
+    assert b"stray" not in received
+
+
+@pytest.mark.parametrize("body", [[b""], [b"", b""], [b"stray"]])
 def test_an_informational_status_as_the_answer_closes_its_connection(
     body: list[bytes],
 ) -> None:
@@ -1281,15 +1311,18 @@ def test_an_informational_status_as_the_answer_closes_its_connection(
         received = _conversation(server.server_address[1], _GET, _GET)
     assert received.count(b"HTTP/1.1 ") == 1
     assert b"\r\nConnection: close\r\n" in received
+    assert b"Content-Length" not in received
+    assert received.endswith(b"\r\n\r\n")
 
 
 @pytest.mark.parametrize(
     "request_",
     [
         _LAST,
+        b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive, Close\r\n\r\n",
         b"GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n",
     ],
-    ids=["asked", "HTTP/1.0"],
+    ids=["asked", "asked in a list", "HTTP/1.0"],
 )
 def test_a_connection_the_server_closes_is_said_to_close(request_: bytes) -> None:
     with _host_serving(_replying("200 OK", _OK, [b"ok"])) as server:
@@ -1297,10 +1330,25 @@ def test_a_connection_the_server_closes_is_said_to_close(request_: bytes) -> Non
     assert _replies(received) == [(200, b"ok", "close")]
 
 
-def test_a_response_without_a_length_closes_its_connection() -> None:
-    with _host_serving(_replying("200 OK", [], [b"o", b"k"])) as server:
+@pytest.mark.parametrize("length", [None, "x", "+2", "2_"])
+def test_a_response_without_a_length_closes_its_connection(length: str | None) -> None:
+    headers = [] if length is None else [("Content-Length", length)]
+    with _host_serving(_replying("200 OK", headers, [b"o", b"k"])) as server:
         received = _conversation(server.server_address[1], _GET, _GET)
-    assert _replies(received) == [(200, b"ok", "close")]
+    assert received.count(b"HTTP/1.1 ") == 1
+    assert b"\r\nConnection: close\r\n" in received
+
+
+@pytest.mark.parametrize("length", ["1", "10"])
+def test_a_body_that_is_not_its_stated_length_closes_its_connection(
+    length: str,
+) -> None:
+    # The caller would read the rest of it as the next response, or the
+    # next response as the rest of it.
+    stated = _replying("200 OK", [("Content-Length", length)], [b"o", b"k"])
+    with _host_serving(stated) as server:
+        received = _conversation(server.server_address[1], _GET, _GET)
+    assert received.count(b"HTTP/1.1 ") == 1
 
 
 def test_a_response_that_fails_after_its_head_closes_its_connection() -> None:
@@ -1345,16 +1393,22 @@ def test_past_the_bound_an_unread_body_is_left_and_the_connection_closed() -> No
         assert closed_by_server(client)
 
 
-def test_a_body_of_unknown_length_closes_its_connection() -> None:
-    # Django's server reads no body under a Transfer-Encoding, so its
-    # chunks would be read as the next request.
-    chunked = (
+@pytest.mark.parametrize(
+    "request_",
+    [
         b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n"
-        b"5\r\nhello\r\n0\r\n\r\n"
-    )
+        b"5\r\nhello\r\n0\r\n\r\n",
+        *(_post(text, b"hello" + _GET) for text in ("-1", "+5", "0x5", "1_0", "5x")),
+    ],
+    ids=["chunked", "-1", "+5", "0x5", "1_0", "5x"],
+)
+def test_a_body_of_unknown_length_closes_its_connection(request_: bytes) -> None:
+    # Django's server reads no body under a Transfer-Encoding, and reads a
+    # Content-Length with int(), so that -1 reads nothing and 0x5 fails to
+    # 0: what is left would be read as the next request.
     refusing = _replying("401 Unauthorized", _OK, [b"no"])
     with _host_serving(refusing) as server:
-        received = _conversation(server.server_address[1], chunked, _GET)
+        received = _conversation(server.server_address[1], request_, _GET)
     assert _replies(received) == [(401, b"no", "close")]
 
 

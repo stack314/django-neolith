@@ -22,18 +22,22 @@ server would strip every Unicode whitespace character there.
 them, OWS at the end included.
 
 **Connections.** Each response after which the server closes the
-connection says ``Connection: close``: one the client asked to close, an
-HTTP/1.0 one, one with no ``Content-Length``, one that answers with a 1xx,
-one that leaves more than 256 KiB of its request body unread, one to a
-request with a ``Transfer-Encoding``, whose body Django's server does not
-read, and one that ends while Drain runs. A response the app ends by
-raising after its head was sent closes the connection too, as does one
-that ends while Drain begins after its head was sent, both without saying
-so. A 204 or 304 keeps the connection, and no body is sent with one. What
-is left of a request body the app did not read, up to 256 KiB, is read in
-pieces of 64 KiB and dropped, where Django's server reads it whole in one
-read; a longer rest is not read. Django's ``runserver`` and its test live
-server keep Django's behaviour.
+connection says ``Connection: close``: one to a request whose
+``Connection`` holds ``close``, or to HTTP/1.0; one whose
+``Content-Length`` is missing or not digits; a 1xx, which is never a final
+answer; one that leaves more than 256 KiB of its request body unread, or
+a body of unknown length: under a ``Transfer-Encoding``, which Django's
+server does not decode, or a ``Content-Length`` that is not digits; and
+one that ends while Drain runs. Three close it without saying so, since
+their head was sent: a response whose body is not the length it states,
+one the app ends by raising, and one that ends while Drain begins after its
+head was sent. A 204 or 304 keeps the connection, and a response with no
+content (to HEAD, a 1xx, a 204 or a 304) is sent without the bytes an app
+gives for it, and a 1xx or 204 with no ``Content-Length``. What is left of
+a request body the app did not read, up to 256 KiB, is read in pieces of
+64 KiB and dropped, where Django's server reads it whole in one read; a
+longer rest is not read. Django's ``runserver`` and its test live server
+keep Django's behaviour.
 
 **Which requests are in flight.** One lock holds the state of each open
 connection: idle, or busy with a request. A request is in flight from the
@@ -266,6 +270,29 @@ def _discard(body: _Readable, unread: int) -> bool:
     return True
 
 
+def _stated(values: list[str]) -> int | None:
+    """The length a message's ``Content-Length`` fields state: one field
+    of 1 to 19 digits, with OWS around them (RFC 9112, section 6.3, as
+    spec 03 bounds it in HTTP-38), or ``None``.
+    """
+    if len(values) != 1:
+        return None
+    text = values[0].strip(" \t")
+    fits = text.isascii() and text.isdigit() and len(text) <= 19
+    return int(text) if fits else None
+
+
+def _closes(values: list[str]) -> bool:
+    """Whether ``Connection`` field values hold the ``close`` option (RFC
+    9112, section 9.6): a whole token of any list, ignoring case.
+    """
+    return any(
+        option.strip(" \t").lower() == "close"
+        for value in values
+        for option in value.split(",")
+    )
+
+
 class _Counted:
     """A request's stream, with the number of bytes read of it."""
 
@@ -295,6 +322,7 @@ class _ServerHandler(ServerHandler):
     # Set by wsgiref from start_response() until close().
     status: str | None
     headers: Headers
+    bytes_sent: int
 
     def __init__(
         self,
@@ -314,9 +342,15 @@ class _ServerHandler(ServerHandler):
     def _unread(self) -> int | None:
         """The bytes left of the request body, or ``None`` when that is not
         known: under a ``Transfer-Encoding``, which Django's server does not
-        decode, the body is not read at all, and its length is unknown.
+        decode, or a ``Content-Length`` that is not digits, which Django's
+        server reads with ``int()``, so that ``-1`` reads nothing and
+        ``0x5`` fails to 0.
         """
-        if "Transfer-Encoding" in self.request_handler.headers:
+        fields = self.request_handler.headers
+        if "Transfer-Encoding" in fields or (
+            "Content-Length" in fields
+            and _stated(fields.get_all("Content-Length", [])) is None
+        ):
             return None
         return max(self._length - self._body.count, 0)
 
@@ -327,22 +361,46 @@ class _ServerHandler(ServerHandler):
     def _code(self) -> int:
         return int(self.status[:3]) if self.status else 0
 
+    def _bodiless(self) -> bool:
+        """Whether the response holds no content: one to HEAD (RFC 9110,
+        section 9.3.2), or a 1xx, a 204 or a 304 (sections 15.2, 15.3.5
+        and 15.4.5). It ends with its header section (RFC 9112, section
+        6.3), so bytes sent after that would be read as the next response.
+        """
+        code = self._code()
+        return (
+            self.request_handler.command == "HEAD" or code < 200 or code in (204, 304)
+        )
+
+    def set_content_length(self) -> None:
+        # wsgiref states the length of a body given in one piece; a response
+        # with no content has none to state.
+        if not self._bodiless():
+            super().set_content_length()
+
     def cleanup_headers(self) -> None:
         handler = self.request_handler
         # The client asked for the connection to close, or spoke HTTP/1.0
-        # without asking to keep it (http.server's parse_request).
-        closing = handler.close_connection or self.headers.get("Connection") == "close"
+        # without asking to keep it (http.server's parse_request, which
+        # reads only a Connection value that is exactly "close").
+        closing = (
+            handler.close_connection
+            or _closes(handler.headers.get_all("Connection", []))
+            or _closes(self.headers.get_all("Connection"))
+        )
         super().cleanup_headers()
         code = self._code()
+        if code < 200 or code == 204:
+            # A server sends no Content-Length in these (RFC 9110, 8.6).
+            del self.headers["Content-Length"]
         framed = (
-            code in (204, 304)
-            or handler.command == "HEAD"
-            or "Content-Length" in self.headers
+            self._bodiless()
+            or _stated(self.headers.get_all("Content-Length")) is not None
         )
         # A 1xx is never a final response (RFC 9110, section 15.2), so after
         # one the request has no answer and the connection cannot carry
-        # another; a 204 or a 304 ends with its header section (RFC 9112,
-        # section 6.3), where Django's server takes it as unframed.
+        # another; a 204 or a 304 is framed, where Django's server takes one
+        # with no Content-Length as unframed.
         closing = (
             closing
             or code < 200
@@ -356,10 +414,17 @@ class _ServerHandler(ServerHandler):
         handler.close_connection = closing
 
     def write(self, data: bytes) -> None:
-        # A 204 or a 304 holds no content (RFC 9110, sections 15.3.5 and
-        # 15.4.5): bytes sent after its header section would be read as the
-        # start of the next response.
-        super().write(b"" if self._code() in (204, 304) else data)
+        super().write(b"" if self._bodiless() else data)
+
+    def finish_content(self) -> None:
+        super().finish_content()
+        if not self._bodiless() and (
+            _stated(self.headers.get_all("Content-Length")) != self.bytes_sent
+        ):
+            # The body sent is not the length stated, so the caller would
+            # read the next response as part of this one, or the rest of
+            # this one as the next.
+            self.request_handler.close_connection = True
 
     def close(self) -> None:
         # Django's ServerHandler.close() reads the whole rest of the body in
