@@ -457,7 +457,7 @@ def test_an_exception_from_the_action_reaches_the_caller_as_internal(
         _connect(Recording(_raises(error))).reserve(_reserve())
     _assert_internal(raised)
     assert "hunter2" not in raised.value.message
-    assert caplog.records[-1].exc_info is not None
+    assert caplog.records[-1].exc_info
     assert caplog.records[-1].exc_info[1] is error
 
 

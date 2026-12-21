@@ -13,7 +13,7 @@ import json
 import math
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Any, cast
+from typing import Any
 
 import pytest
 from hypothesis import given
@@ -54,7 +54,8 @@ def _base(**given: object) -> Values:
         "record": Nested(label=""),
         "enum": Colour.RED,
     }
-    return Values.model_construct(**cast("dict[str, Any]", {**fields, **given}))
+    merged: dict[str, Any] = {**fields, **given}
+    return Values.model_construct(**merged)
 
 
 def _echo(over_both: OverBoth, sent: Values) -> list[object]:

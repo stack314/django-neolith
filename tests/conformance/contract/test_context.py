@@ -184,7 +184,7 @@ def test_a_call_whose_principal_is_not_valid_fails_internal_at_the_caller(
     assert len(records) == 2
     for record in records:
         assert "principal is not valid" in record.getMessage()
-        assert record.exc_info is not None
+        assert record.exc_info
         assert type(record.exc_info[1]) is ValueError
     for trace, _ in seen:
         assert sum(trace in record.getMessage() for record in records) == 1
