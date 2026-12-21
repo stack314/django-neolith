@@ -14,6 +14,7 @@ import json
 import re
 import textwrap
 from collections import OrderedDict
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -331,6 +332,180 @@ def test_following_the_advice_of_the_providers_row_admits_the_host() -> None:
     assert built(neolith) == [_twice(2, 0)]
     del neolith["REMOTE_PROVIDERS"]["stock.v1"][2]
     assert built(neolith) == []
+
+
+# Each reader of the two keys takes a container or a text only in its exact
+# type, and an identity or a policy only as written, so a value of another
+# type is refused by its row alone and none of its own code runs.
+
+_RAN: list[str] = []
+
+
+def _recorded(base: type, name: str) -> Callable[..., object]:
+    method = getattr(base, name)
+
+    def recorded(self: object, *args: object, **kwargs: object) -> object:
+        _RAN.append(f"{type(self).__name__}.{name}")
+        return method(self, *args, **kwargs)
+
+    return recorded
+
+
+class _Text(str):
+    """Text whose own code records each call."""
+
+
+class _Table(dict[object, object]):
+    """A ``dict`` whose own code records each call."""
+
+
+class _Listing(list[object]):
+    """A ``list`` whose own code records each call."""
+
+
+def _record(sub: type, base: type, names: str) -> None:
+    for name in names.split():
+        setattr(sub, name, _recorded(base, name))
+
+
+_record(_Text, str, "__eq__ __ne__ __hash__ __len__ __iter__ __getitem__")
+_record(_Text, str, "__contains__ __str__ __format__")
+_record(_Table, dict, "__eq__ __len__ __iter__ __getitem__ __contains__")
+_record(_Table, dict, "items keys values get")
+_record(_Listing, list, "__eq__ __len__ __iter__ __getitem__")
+
+
+def _not_identity(key: str) -> str:
+    return f"{key}: expected a contract identity, such as <contract>.v1"
+
+
+_UNMET = (
+    "app web: requires: {} has no provider; no app of this host provides it and "
+    f"{REMOTE} has no entry for it"
+)
+
+
+@pytest.mark.spec("APP-16", "APP-64", "APP-65")
+@pytest.mark.parametrize(
+    ("policies", "providers", "refused", "resolved"),
+    [
+        # A key that is a str subclass orders nothing (local_first, routed).
+        (
+            {_Text("stock.v1"): "local-first"},
+            both([entry(A), entry(B)]),
+            [_not_identity(f"{ROUTING}: key of type _Text"), _LISTS.format(2)],
+            [],
+        ),
+        # A dict subclass names no policy (_routing).
+        (
+            _Table({"stock.v1": "local-first"}),
+            both([entry(A), entry(B)]),
+            [
+                f"{ROUTING}: expected a dict of contract identities, got _Table",
+                _LISTS.format(2),
+            ],
+            [],
+        ),
+        # An entry or OPTIONS that is a dict subclass has no url (_url_of).
+        (
+            {"stock.v1": "local-first"},
+            both([entry(A), _Table(entry(A))]),
+            [
+                f'{REMOTE}["stock.v1"][1]: expected a dict with the keys BACKEND '
+                "and OPTIONS, got _Table"
+            ],
+            [],
+        ),
+        (
+            {"stock.v1": "local-first"},
+            both([entry(A), {"BACKEND": TRANSPORT, "OPTIONS": _Table({"url": A})}]),
+            [f'{REMOTE}["stock.v1"][1]["OPTIONS"]: expected a dict, got _Table'],
+            [],
+        ),
+        # A url that is a str subclass, listed twice, is not compared (_url_of).
+        (
+            {"stock.v1": "local-first"},
+            both([entry(_Text(A)), entry(_Text(A))]),
+            [
+                f'{REMOTE}["stock.v1"][{i}]["OPTIONS"]["url"]: expected a str, '
+                "got _Text"
+                for i in (0, 1)
+            ],
+            [],
+        ),
+        # A key that is no identity orders nothing (local_first, routed).
+        (
+            {"Stock.V1": "local-first"},
+            {**both([entry(A)]), "Stock.V1": [entry(A), entry(B)]},
+            [
+                _not_identity(f"{ROUTING}: key 'Stock.V1'"),
+                _not_identity(f"{REMOTE}: key 'Stock.V1'"),
+                f"{REMOTE}['Stock.V1']: lists 2 providers; with the single routing "
+                "policy a contract has one provider; to try them in order, name "
+                f"local-first for it in {ROUTING}",
+            ],
+            [],
+        ),
+        # A policy is compared as written (local_first).
+        (
+            {"stock.v1": "Local-First"},
+            both([entry(A), entry(B)]),
+            [
+                f'{ROUTING}["stock.v1"]: {NOT_A_POLICY.format("stock.v1")}',
+                _LISTS.format(2),
+            ],
+            [],
+        ),
+        # A key that is a str subclass lists nothing (_listed).
+        (
+            {"stock.v1": "local-first"},
+            {_Text("stock.v1"): [entry(A)], "couriers.v3": [entry(A)]},
+            [_not_identity(f"{REMOTE}: key of type _Text")],
+            [_UNMET.format("stock.v1")],
+        ),
+        # A list subclass or a dict subclass lists nothing (_listed, _remote).
+        (
+            {"stock.v1": "local-first"},
+            both(_Listing([entry(A)])),
+            [f'{REMOTE}["stock.v1"]: expected a list of providers, got _Listing'],
+            [],
+        ),
+        (
+            {"stock.v1": "local-first"},
+            _Table(both([entry(A)])),
+            [f"{REMOTE}: expected a dict of contract identities, got _Table"],
+            [_UNMET.format("couriers.v3"), _UNMET.format("stock.v1")],
+        ),
+    ],
+)
+def test_each_reader_takes_only_the_exact_type_and_the_identity_as_written(
+    policies: object, providers: object, refused: list[str], resolved: list[str]
+) -> None:
+    neolith = {"ROUTING_POLICIES": policies, "REMOTE_PROVIDERS": providers}
+    _RAN.clear()
+    assert problems(neolith) == sorted(refused)
+    assert built(neolith) == sorted(refused + resolved)
+    assert _RAN == []
+
+
+@pytest.mark.spec("APP-16", "APP-64")
+def test_a_neolith_that_is_a_dict_subclass_is_read_by_no_reader() -> None:
+    neolith = _Table(
+        ROUTING_POLICIES={"stock.v1": "local-first"},
+        REMOTE_PROVIDERS=both([entry(A)]),
+    )
+    _RAN.clear()
+    assert _checks.local_first(neolith) == frozenset()
+    assert _checks.routed(neolith) == {}
+    assert _checks.remote_urls(neolith) == {}
+    with pytest.raises(ImproperlyConfigured) as refused:
+        configure([WEB], {"MIDDLEWARE": deployer()["MIDDLEWARE"], "NEOLITH": neolith})
+    assert str(refused.value).splitlines() == [
+        "NEOLITH: expected a dict, got _Table",
+        _UNMET.format("couriers.v3"),
+        _UNMET.format("stock.v1"),
+    ]
+    assert _RAN == []
 
 
 # No message shows a url or a policy value that was refused (ADR 0031, the
