@@ -15,9 +15,11 @@ request with a header line that is not a field, after which the standard
 library's parser reads no more fields; that is the only defect the parser
 records that is refused.
 
-**Header values.** Each field's value is handed to Django with only OWS
-removed from either end (spec 03, HTTP-21), where Django's server would
-strip every Unicode whitespace character there.
+**Header values.** Each field's value set in an ``HTTP_`` variable has
+only OWS removed from either end (spec 03, HTTP-21), where Django's
+server would strip every Unicode whitespace character there.
+``CONTENT_TYPE`` and ``CONTENT_LENGTH`` stay as Django's server sets
+them, OWS at the end included.
 
 **Which requests are in flight.** One lock holds the state of each open
 connection: idle, or busy with a request. A request is in flight from the
