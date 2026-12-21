@@ -51,6 +51,11 @@ EVERY = (
 )
 
 
+# Whitespace that is not OWS (spec 03, HTTP-21): outside ASCII, or an ASCII
+# control character that Python's str.strip() removes.
+NOT_OWS = ("\xa0", "\x85", "\x1f", "\x0b", "\x0c", "\x1c")
+
+
 def _error(answer: Answer, kind: str, status: int) -> dict[str, Any]:
     """The neolith error body of ``answer``, of ``kind`` and ``status``."""
     assert answer.status == status, answer
@@ -262,7 +267,7 @@ def test_an_unlisted_app_with_no_principal_is_served(caller: Caller) -> None:
 
 
 @pytest.mark.conformance_case("wire_malformed_principal_is_invalid_argument")
-@pytest.mark.spec("HTTP-46")
+@pytest.mark.spec("HTTP-21", "HTTP-46")
 @pytest.mark.parametrize(
     "principal",
     [
@@ -273,6 +278,7 @@ def test_an_unlisted_app_with_no_principal_is_served(caller: Caller) -> None:
         b64url(b'{"issuer":"i","subject":"s","extra":1}'),
         b64url(b'{"issuer":"i","subject":"s","subject":"t"}'),
         PRINCIPAL_HEADER + "=",
+        *(PRINCIPAL_HEADER + space for space in NOT_OWS),
     ],
     ids=[
         "empty",
@@ -282,6 +288,7 @@ def test_an_unlisted_app_with_no_principal_is_served(caller: Caller) -> None:
         "another-member",
         "a-member-twice",
         "padded",
+        *(f"ending-in-U+{ord(space):04X}" for space in NOT_OWS),
     ],
 )
 def test_a_listed_app_s_malformed_principal_is_400(
@@ -336,10 +343,19 @@ def test_a_budget_and_a_key_in_their_forms_reach_the_action(
         ("Idempotency-Key", '"k";a=1'),
         # 256 characters once unescaped.
         ("Idempotency-Key", '"' + "k" * 254 + '\\"\\\\"'),
-        # Whitespace inside, and a character outside ASCII (HTTP-21). One at
-        # either end is #156.
+        # Whitespace inside, and a character outside ASCII (HTTP-21), there
+        # or at either end: only SP and HTAB are OWS.
         ("Neolith-Timeout", "10 00"),
         ("Idempotency-Key", '"k\xe9"'),
+        *(
+            (name, value)
+            for name, form in [
+                ("Neolith-Timeout", "1000"),
+                ("Idempotency-Key", '"k"'),
+            ]
+            for space in NOT_OWS
+            for value in (space + form, form + space)
+        ),
     ],
 )
 def test_a_context_header_outside_its_form_is_invalid_argument(
