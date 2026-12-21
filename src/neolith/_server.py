@@ -21,6 +21,26 @@ server would strip every Unicode whitespace character there.
 ``CONTENT_TYPE`` and ``CONTENT_LENGTH`` stay as Django's server sets
 them, OWS at the end included.
 
+**Connections.** Each response after which the server closes the
+connection says ``Connection: close``: one to a request whose
+``Connection`` holds ``close``, or to HTTP/1.0 without
+``Connection: keep-alive``; one with content whose ``Content-Length`` is
+missing or is not one field of 1 to 19 digits (an answer to HEAD, a 204
+and a 304 have no content); a 1xx, which is never a final answer; one
+that leaves more than 256 KiB of its request body unread, or a body of
+unknown length: under a ``Transfer-Encoding``, which Django's server does
+not decode, or a ``Content-Length`` that is not 1 to 19 digits; and one
+that ends while Drain runs. Three close it without saying so, since
+their head was sent: a response whose body is not the length it states,
+one the app ends by raising, and one that ends while Drain begins after its
+head was sent. A 204 or 304 keeps the connection, and a response with no
+content (to HEAD, a 1xx, a 204 or a 304) is sent without the bytes an app
+gives for it, and a 1xx or 204 with no ``Content-Length``. What is left of
+a request body the app did not read, up to 256 KiB, is read in pieces of
+64 KiB and dropped, where Django's server reads it whole in one read; a
+longer rest is not read. Django's ``runserver`` and its test live server
+keep Django's behaviour.
+
 **Which requests are in flight.** One lock holds the state of each open
 connection: idle, or busy with a request. A request is in flight from the
 moment its request line is read until the request handler returns, which is
@@ -63,9 +83,16 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import FrameType
-from typing import Any, Final, NoReturn, Protocol, TextIO
+from typing import Any, BinaryIO, Final, NoReturn, Protocol, TextIO, cast
+from wsgiref.headers import Headers
+from wsgiref.types import ErrorStream, WSGIApplication, WSGIEnvironment
 
-from django.core.servers.basehttp import ThreadedWSGIServer, WSGIRequestHandler
+from django.core.handlers.wsgi import LimitedStream
+from django.core.servers.basehttp import (
+    ServerHandler,
+    ThreadedWSGIServer,
+    WSGIRequestHandler,
+)
 
 from neolith import _checks
 from neolith._frozen import once
@@ -81,6 +108,12 @@ _SINGLE_FIELDS: Final = ("Content-Type", "Content-Length")
 # lines that hold only whitespace, which Python's parser keeps and RFC 9112,
 # section 5.2, reads as SP.
 _TRIMMED: Final = " \t\r\n"
+# How much of a request body the app left unread is read and dropped so that
+# its connection can serve another request, and in pieces of what size: as
+# Go's net/http server, which reads up to 256 KiB of it and otherwise closes
+# the connection (maxPostHandlerReadBytes, net/http/server.go).
+_DISCARDED: Final = 256 * 1024
+_PIECE: Final = 64 * 1024
 
 
 def drain_bound(deadline: float | None) -> float:
@@ -173,6 +206,11 @@ class Connections:
             self._open.pop(handler, None)
         self._woken()
 
+    def draining(self) -> bool:
+        """Whether Drain has begun."""
+        with self._lock:
+            return self._draining
+
     def drain(self) -> int:
         """Begin Drain: refuse every request and connection from now on, and
         shut down every connection that is between requests. Returns the
@@ -212,9 +250,200 @@ class Connections:
         return {h: r for h, r in self._open.items() if r is not None}
 
 
+class _Readable(Protocol):
+    """What is read of a request body: up to ``size`` bytes at a time."""
+
+    def read(self, size: int, /) -> bytes: ...
+
+
+def _discard(body: _Readable, unread: int) -> bool:
+    """Read and drop the ``unread`` bytes left of a request body, in pieces
+    of at most ``_PIECE`` bytes; whether all were read, so that the
+    connection can serve another request. Nothing is read of more than
+    ``_DISCARDED`` bytes.
+    """
+    if unread > _DISCARDED:
+        return False
+    while unread > 0:
+        piece = body.read(min(unread, _PIECE))
+        if not piece:
+            return False
+        unread -= len(piece)
+    return True
+
+
+def _stated(values: list[str]) -> int | None:
+    """The length a message's ``Content-Length`` fields state: one field
+    of 1 to 19 digits, with OWS around them (RFC 9112, section 6.3, as
+    spec 03 bounds it in HTTP-38), or ``None``.
+    """
+    if len(values) != 1:
+        return None
+    text = values[0].strip(" \t")
+    fits = text.isascii() and text.isdigit() and len(text) <= 19
+    return int(text) if fits else None
+
+
+def _closes(values: list[str]) -> bool:
+    """Whether ``Connection`` field values hold the ``close`` option (RFC
+    9112, section 9.6): a whole token of any list, ignoring case.
+    """
+    return any(
+        option.strip(" \t").lower() == "close"
+        for value in values
+        for option in value.split(",")
+    )
+
+
+class _Counted:
+    """A request's stream, with the number of bytes read of it."""
+
+    def __init__(self, stream: BinaryIO) -> None:
+        self._stream = stream
+        self.count = 0
+
+    def read(self, size: int = -1, /) -> bytes:
+        data: bytes = self._stream.read(size)
+        self.count += len(data)
+        return data
+
+    def readline(self, size: int = -1, /) -> bytes:
+        data: bytes = self._stream.readline(size)
+        self.count += len(data)
+        return data
+
+
+class _ServerHandler(ServerHandler):
+    """Django's response handler for its development server, which says
+    ``Connection: close`` on every response after which the connection
+    closes, keeps the connection after a response that has no body, and
+    reads only a bounded rest of a request body the app left unread.
+    """
+
+    request_handler: "_Handler"
+    # Set by wsgiref from start_response() until close().
+    status: str | None
+    headers: Headers
+    bytes_sent: int
+
+    def __init__(
+        self,
+        stdin: BinaryIO,
+        stdout: BinaryIO,
+        stderr: ErrorStream,
+        environ: WSGIEnvironment,
+    ) -> None:
+        self._body = _Counted(stdin)
+        # Whether close() was reached: it is not when the app raised after
+        # the response's head was sent, so its body was cut short.
+        self.finished = False
+        super().__init__(self._body, stdout, stderr, environ)
+        given = self.get_stdin()
+        self._length = given.limit if isinstance(given, LimitedStream) else 0
+
+    def _unread(self) -> int | None:
+        """The bytes left of the request body, or ``None`` when that is not
+        known: under a ``Transfer-Encoding``, which Django's server does not
+        decode, or a ``Content-Length`` that is not 1 to 19 digits, which
+        Django's server reads with ``int()``, so that ``-1`` reads nothing
+        and ``0x5`` fails to 0.
+        """
+        fields = self.request_handler.headers
+        if "Transfer-Encoding" in fields or (
+            "Content-Length" in fields
+            and _stated(fields.get_all("Content-Length", [])) is None
+        ):
+            return None
+        return max(self._length - self._body.count, 0)
+
+    def _too_long(self) -> bool:
+        unread = self._unread()
+        return unread is None or unread > _DISCARDED
+
+    def _code(self) -> int:
+        return int(self.status[:3]) if self.status else 0
+
+    def _bodiless(self) -> bool:
+        """Whether the response holds no content: one to HEAD (RFC 9110,
+        section 9.3.2), or a 1xx, a 204 or a 304 (sections 15.2, 15.3.5
+        and 15.4.5). It ends with its header section (RFC 9112, section
+        6.3), so bytes sent after that would be read as the next response.
+        """
+        code = self._code()
+        return (
+            self.request_handler.command == "HEAD" or code < 200 or code in (204, 304)
+        )
+
+    def set_content_length(self) -> None:
+        # wsgiref states the length of a body given in one piece; a response
+        # with no content has none to state.
+        if not self._bodiless():
+            super().set_content_length()
+
+    def cleanup_headers(self) -> None:
+        handler = self.request_handler
+        # The client asked for the connection to close, or spoke HTTP/1.0
+        # without asking to keep it (http.server's parse_request, which
+        # reads only a Connection value that is exactly "close").
+        closing = handler.close_connection or _closes(
+            handler.headers.get_all("Connection", [])
+        )
+        super().cleanup_headers()
+        code = self._code()
+        if code < 200 or code == 204:
+            # A server sends no Content-Length in these (RFC 9110, 8.6).
+            del self.headers["Content-Length"]
+        framed = (
+            self._bodiless()
+            or _stated(self.headers.get_all("Content-Length")) is not None
+        )
+        # A 1xx is never a final response (RFC 9110, section 15.2), so after
+        # one the request has no answer and the connection cannot carry
+        # another; a 204 or a 304 is framed, where Django's server takes one
+        # with no Content-Length as unframed.
+        closing = (
+            closing
+            or code < 200
+            or not framed
+            or self._too_long()
+            or handler.server.connections.draining()
+        )
+        del self.headers["Connection"]
+        if closing:
+            self.headers["Connection"] = "close"
+        handler.close_connection = closing
+
+    def write(self, data: bytes) -> None:
+        super().write(b"" if self._bodiless() else data)
+
+    def finish_content(self) -> None:
+        super().finish_content()
+        if not self._bodiless() and (
+            _stated(self.headers.get_all("Content-Length")) != self.bytes_sent
+        ):
+            # The body sent is not the length stated, so the caller would
+            # read the next response as part of this one, or the rest of
+            # this one as the next.
+            self.request_handler.close_connection = True
+
+    def close(self) -> None:
+        # Django's ServerHandler.close() reads the whole rest of the body in
+        # one read, however long it is; it is skipped for a bounded one.
+        try:
+            try:
+                unread = self._unread()
+                if unread is None or not _discard(self.get_stdin(), unread):
+                    self.request_handler.close_connection = True
+            except OSError:
+                self.request_handler.close_connection = True
+            self.finished = True
+        finally:
+            super(ServerHandler, self).close()
+
+
 class _Handler(WSGIRequestHandler):
     """Django's request handler, which reports each connection and request
-    to the server's table.
+    to the server's table, and builds this module's response handler.
     """
 
     server: "_Server"
@@ -284,10 +513,33 @@ class _Handler(WSGIRequestHandler):
 
     def handle_one_request(self) -> None:
         try:
-            super().handle_one_request()
+            self._handle_one_request()
         finally:
             if self.server.connections.ended(self):
                 self.close_connection = True
+
+    def _handle_one_request(self) -> None:
+        # Django's WSGIRequestHandler.handle_one_request, which builds
+        # Django's ServerHandler by name, with this module's in its place.
+        self.raw_requestline = self.rfile.readline(65537)
+        if len(self.raw_requestline) > 65536:
+            self.requestline = ""
+            self.request_version = ""
+            self.command = ""
+            self.send_error(414)
+            return
+        if not self.parse_request():
+            return
+        handler = _ServerHandler(
+            self.rfile, self.wfile, self.get_stderr(), self.get_environ()
+        )
+        handler.request_handler = self
+        # The app is set before the server serves.
+        handler.run(cast("WSGIApplication", self.server.get_app()))
+        if not handler.finished:
+            # The response was cut short, or never begun, and what is left
+            # of the request is unknown.
+            self.close_connection = True
 
     def finish(self) -> None:
         try:
