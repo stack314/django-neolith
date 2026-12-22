@@ -916,6 +916,36 @@ class AsyncAuthenticate(CallerBackend):
         return None
 
 
+class StaticAsyncAuthenticate(CallerBackend):
+    @staticmethod
+    async def authenticate(request: HttpRequest, contract: str) -> str | None:  # type: ignore[override]
+        return None
+
+
+class ClassAsyncAuthenticate(CallerBackend):
+    @classmethod
+    async def authenticate(cls, request: HttpRequest, contract: str) -> str | None:  # type: ignore[override]
+        return None
+
+
+class StaticAauthenticate(CallerBackend):
+    def authenticate(self, request: HttpRequest, contract: str) -> str | None:
+        return None
+
+    @staticmethod
+    async def aauthenticate(request: HttpRequest, contract: str) -> str | None:
+        return None
+
+
+class ClassAauthenticate(CallerBackend):
+    def authenticate(self, request: HttpRequest, contract: str) -> str | None:
+        return None
+
+    @classmethod
+    async def aauthenticate(cls, request: HttpRequest, contract: str) -> str | None:
+        return None
+
+
 class SyncAauthenticate(CallerBackend):
     def authenticate(self, request: HttpRequest, contract: str) -> str | None:
         return None
@@ -955,6 +985,14 @@ _BUILD_ROWS: list[tuple[str, str]] = [
         f"{HERE}.AsyncAuthenticate",
         "authenticate is a coroutine function; it is a plain one",
     ),
+    (
+        f"{HERE}.StaticAsyncAuthenticate",
+        "authenticate is a coroutine function; it is a plain one",
+    ),
+    (
+        f"{HERE}.ClassAsyncAuthenticate",
+        "authenticate is a coroutine function; it is a plain one",
+    ),
     (f"{HERE}.SyncAauthenticate", "aauthenticate is not a coroutine function"),
     (
         f"{HERE}.Raises",
@@ -976,6 +1014,16 @@ def test_a_backend_set_up_cannot_build_is_refused_naming_its_entry(
     assert len(problems) == 1, problems
     assert problems[0].startswith(f"{SETTING}[0] ({path}): ")
     assert said in problems[0]
+
+
+@pytest.mark.parametrize("backend", [StaticAauthenticate, ClassAauthenticate])
+def test_an_aauthenticate_that_is_a_static_or_class_method_builds(
+    backend: type[CallerBackend],
+) -> None:
+    """The coroutine function is read from under the staticmethod or classmethod."""
+    built_now, problems = build([entry(f"{HERE}.{backend.__name__}")])
+    assert problems == []
+    assert type(built_now[0].backend) is backend
 
 
 def test_every_entry_is_built_or_refused_and_none_stops_another() -> None:

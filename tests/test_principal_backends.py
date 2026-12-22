@@ -106,6 +106,22 @@ class AsyncResolve(PrincipalBackend):
         return None
 
 
+class StaticAsyncResolve(PrincipalBackend):
+    request_inputs = ()
+
+    @staticmethod
+    async def resolve(request: HttpRequest) -> Principal | None:  # type: ignore[override]
+        return None
+
+
+class ClassAsyncResolve(PrincipalBackend):
+    request_inputs = ()
+
+    @classmethod
+    async def resolve(cls, request: HttpRequest) -> Principal | None:  # type: ignore[override]
+        return None
+
+
 class SyncAresolve(PrincipalBackend):
     request_inputs = ()
 
@@ -296,6 +312,8 @@ _BUILD_REFUSALS = [
     (entry(f"{HERE}.Unrelated"), "is not a subclass of"),
     (entry(f"{HERE}.Abstract"), "is abstract; it does not define resolve"),
     (entry(f"{HERE}.AsyncResolve"), "resolve is a coroutine function"),
+    (entry(f"{HERE}.StaticAsyncResolve"), "resolve is a coroutine function"),
+    (entry(f"{HERE}.ClassAsyncResolve"), "resolve is a coroutine function"),
     (entry(f"{HERE}.SyncAresolve"), "aresolve is not a coroutine function"),
     (
         entry(f"{HERE}.Raises", issuer="x"),

@@ -140,8 +140,9 @@ class Transport(Protocol):
     takes ``connect_by=``: a time on this host's clock by which it must have
     a connection ready, or end the attempt with ``unavailable`` (ADR 0031
     Decision 5). The connector passes it only when the attempt's share of
-    the connect phase applies, so a transport used alone need not take it;
-    one that carries no connection, as the in-process one, ignores it.
+    the connect phase applies, so it has a default, and a transport used
+    alone need not take it; one that carries no connection, as the
+    in-process one, ignores it.
     """
 
     @property
@@ -598,14 +599,16 @@ class _Route:
 
 
 def _takes_connect_by(transport: Transport) -> bool:
-    """Whether the transport's ``call`` takes ``connect_by=`` by keyword."""
+    """Whether the transport's ``call`` takes ``connect_by=`` by keyword and
+    can be called without it, as the connector calls it when no share applies.
+    """
     try:
         parameters = inspect.signature(transport.call).parameters
     except (TypeError, ValueError):
         return False
     found = parameters.get("connect_by")
     if found is not None:
-        return found.kind in (
+        return found.default is not inspect.Parameter.empty and found.kind in (
             inspect.Parameter.POSITIONAL_OR_KEYWORD,
             inspect.Parameter.KEYWORD_ONLY,
         )
@@ -679,8 +682,8 @@ class Connector:
                 )
             if more and not _takes_connect_by(each):
                 raise TypeError(
-                    f"{which} takes no connect_by=, which a transport routed "
-                    "among others takes"
+                    f"{which} takes no optional connect_by=, which a transport "
+                    "routed among others takes"
                 )
             # Text from a network gets the network receive check (ADR 0007).
             routes.append(

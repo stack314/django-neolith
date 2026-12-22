@@ -237,7 +237,7 @@ def test_the_provider_side_records_the_original(
         _assert_internal(_call(lambda: original))
     record = caplog.records[-1]
     assert "delivery.v1, action 'reserve': the provider failed" in record.getMessage()
-    assert record.exc_info is not None
+    assert record.exc_info
     logged = record.exc_info[1]
     # The original itself, or the reason its detail could not be sent, chained
     # to it.

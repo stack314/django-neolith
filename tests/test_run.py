@@ -11,6 +11,7 @@ and waits on lines the host prints, never on time (T3).
 import contextlib
 import http.client
 import importlib.metadata
+import io
 import ipaddress
 import logging
 import os
@@ -28,7 +29,8 @@ from typing import IO, Any
 
 import pytest
 from django.core.exceptions import ImproperlyConfigured
-from hypothesis import given
+from django.core.servers.basehttp import ThreadedWSGIServer, WSGIRequestHandler
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from neolith import _checks, _cli, _server
@@ -1181,6 +1183,487 @@ def test_a_connection_is_served_without_nagle_s_delay() -> None:
         server.shutdown()
         server.server_close()
         thread.join(10)
+
+
+@contextlib.contextmanager
+def _host_serving(app: Callable[..., Any]) -> Iterator[_server._Server]:
+    """The host's server, serving ``app`` on a free port."""
+    server = _server.listen("127.0.0.1", 0, ipv6=False)
+    server.set_app(app)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(10)
+
+
+def _replying(
+    status: str, headers: list[tuple[str, str]], body: list[bytes]
+) -> Callable[..., Any]:
+    """An app that answers every request alike, and reads no request body."""
+
+    def app(environ: dict[str, Any], start: Callable[..., object]) -> list[bytes]:
+        # A list of its own: wsgiref adds the server's fields to it.
+        start(status, list(headers))
+        return body
+
+    return app
+
+
+class _Kept(io.BytesIO):
+    """Bytes read back as one connection: a response that ends leaves the
+    rest for the next one, as a client that pipelines reads them.
+    """
+
+    def close(self) -> None:
+        pass
+
+    def makefile(self, mode: str) -> "_Kept":
+        return self
+
+
+def _conversation(port: int, *requests: bytes) -> bytes:
+    """Every byte the server sends on one connection, the requests sent at
+    once, until it closes the connection.
+    """
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+        sock.sendall(b"".join(requests))
+        received = b""
+        while chunk := sock.recv(65536):
+            received += chunk
+    return received
+
+
+def _replies(received: bytes) -> list[tuple[int, bytes, str | None]]:
+    """The status, body and ``Connection`` header of each response."""
+    stream = _Kept(received)
+    replies = []
+    while stream.tell() < len(received):
+        reply = http.client.HTTPResponse(stream)  # type: ignore[arg-type]
+        reply.begin()
+        replies.append((reply.status, reply.read(), reply.getheader("Connection")))
+    return replies
+
+
+_GET = b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+_LAST = b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+_OK = [("Content-Type", "text/plain"), ("Content-Length", "2")]
+
+
+def _post(length: int | str, body: bytes) -> bytes:
+    head = f"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {length}\r\n\r\n"
+    # Latin-1, as HTTP reads a field value's bytes (RFC 9110, section 5.5).
+    return head.encode("latin-1") + body
+
+
+@pytest.mark.parametrize(
+    ("status", "headers"),
+    [
+        ("204 No Content", []),
+        ("204 No Content", [("Content-Length", "5")]),
+        ("304 Not Modified", []),
+    ],
+)
+def test_a_response_with_no_body_keeps_its_connection(
+    status: str, headers: list[tuple[str, str]]
+) -> None:
+    # Such a response ends with its header section (RFC 9112, section 6.3),
+    # so it needs no Content-Length to be framed; any bytes the app gives
+    # for it are not sent, or the caller would read them as the next
+    # response.
+    with _host_serving(_replying(status, headers, [b"stray"])) as server:
+        received = _conversation(server.server_address[1], _GET, _LAST)
+    code = int(status[:3])
+    assert _replies(received) == [(code, b"", None), (code, b"", "close")]
+    # Nor is a length stated for it (RFC 9110, section 8.6).
+    assert b"Content-Length" not in received
+
+
+def test_a_response_to_head_sends_no_body() -> None:
+    def app(
+        environ: dict[str, Any], start: Callable[..., Callable[[bytes], object]]
+    ) -> list[bytes]:
+        write = start("200 OK", [("Content-Length", "5")])
+        write(b"stray")
+        return []
+
+    head = b"HEAD / HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+    with _host_serving(app) as server:
+        received = _conversation(
+            server.server_address[1],
+            head + b"\r\n",
+            head + b"Connection: close\r\n\r\n",
+        )
+    assert received.count(b"HTTP/1.1 200 OK\r\n") == 2
+    assert b"stray" not in received
+
+
+@pytest.mark.parametrize("body", [[b""], [b"", b""], [b"stray"]])
+def test_an_informational_status_as_the_answer_closes_its_connection(
+    body: list[bytes],
+) -> None:
+    # A 1xx is never a final response (RFC 9110, section 15.2), so after an
+    # app answers with one the request has no answer, and the connection
+    # cannot carry another, framed or not.
+    with _host_serving(_replying("103 Early Hints", [], body)) as server:
+        received = _conversation(server.server_address[1], _GET, _GET)
+    assert received.count(b"HTTP/1.1 ") == 1
+    assert b"\r\nConnection: close\r\n" in received
+    assert b"Content-Length" not in received
+    assert received.endswith(b"\r\n\r\n")
+
+
+@pytest.mark.parametrize(
+    "request_",
+    [
+        _LAST,
+        b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive, Close\r\n\r\n",
+        b"GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n",
+    ],
+    ids=["asked", "asked in a list", "HTTP/1.0"],
+)
+def test_a_connection_the_server_closes_is_said_to_close(request_: bytes) -> None:
+    with _host_serving(_replying("200 OK", _OK, [b"ok"])) as server:
+        received = _conversation(server.server_address[1], request_, _GET)
+    assert _replies(received) == [(200, b"ok", "close")]
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        [],
+        *([("Content-Length", text)] for text in ("x", "+2", "2_", "0" * 19 + "2")),
+        [("Content-Length", "2"), ("Content-Length", "2")],
+    ],
+    ids=["none", "x", "+2", "2_", "20 digits", "repeated"],
+)
+def test_a_response_without_a_length_closes_its_connection(
+    headers: list[tuple[str, str]],
+) -> None:
+    with _host_serving(_replying("200 OK", headers, [b"o", b"k"])) as server:
+        received = _conversation(server.server_address[1], _GET, _GET)
+    assert received.count(b"HTTP/1.1 ") == 1
+    assert b"\r\nConnection: close\r\n" in received
+
+
+@pytest.mark.parametrize("length", ["1", "10"])
+def test_a_body_that_is_not_its_stated_length_closes_its_connection(
+    length: str,
+) -> None:
+    # The caller would read the rest of it as the next response, or the
+    # next response as the rest of it.
+    stated = _replying("200 OK", [("Content-Length", length)], [b"o", b"k"])
+    with _host_serving(stated) as server:
+        received = _conversation(server.server_address[1], _GET, _GET)
+    assert received.count(b"HTTP/1.1 ") == 1
+
+
+def test_a_response_that_fails_after_its_head_closes_its_connection() -> None:
+    # Its body is cut short of its Content-Length, so another response on
+    # the connection would be read as the rest of it.
+    def app(environ: dict[str, Any], start: Callable[..., object]) -> Iterator[bytes]:
+        start("200 OK", [("Content-Length", "4")])
+        yield b"ok"
+        raise RuntimeError("the app fails partway")
+
+    with _host_serving(app) as server:
+        received = _conversation(server.server_address[1], _GET, _GET)
+    assert received.count(b"HTTP/1.1 ") == 1
+    assert received.endswith(b"\r\n\r\nok")
+
+
+@pytest.mark.parametrize(
+    ("stated", "body"),
+    [
+        ("1", b"x"),
+        (str(256 * 1024), b"x" * (256 * 1024)),
+        # OWS around a field value is not part of it (RFC 9110, section 5.5).
+        ("5 ", b"hello"),
+        ("5\t", b"hello"),
+    ],
+    ids=["1", "256 KiB", "5 SP", "5 HTAB"],
+)
+def test_a_body_the_app_left_unread_is_discarded_and_the_connection_kept(
+    stated: str, body: bytes
+) -> None:
+    refusing = _replying("401 Unauthorized", _OK, [b"no"])
+    with _host_serving(refusing) as server:
+        received = _conversation(
+            server.server_address[1], _post(stated, body), _GET, _LAST
+        )
+    assert _replies(received) == [
+        (401, b"no", None),
+        (401, b"no", None),
+        (401, b"no", "close"),
+    ]
+
+
+def _read_whole(body: IO[bytes]) -> int:
+    return len(body.read())
+
+
+def _read_by_line(body: IO[bytes]) -> int:
+    return sum(len(line) for line in iter(body.readline, b""))
+
+
+@pytest.mark.parametrize(
+    "reading", [_read_whole, _read_by_line], ids=["read", "readline"]
+)
+def test_a_body_the_app_read_leaves_its_connection_open(
+    reading: Callable[[IO[bytes]], int],
+) -> None:
+    # What the app read of the body is not waited for again: the next
+    # request on the connection is served.
+    def app(environ: dict[str, Any], start: Callable[..., object]) -> list[bytes]:
+        read = str(reading(environ["wsgi.input"])).encode("ascii")
+        start("200 OK", [("Content-Length", str(len(read)))])
+        return [read]
+
+    with _host_serving(app) as server:
+        received = _conversation(
+            server.server_address[1], _post(6, b"a\nb\nc\n"), _GET, _LAST
+        )
+    assert _replies(received) == [
+        (200, b"6", None),
+        (200, b"0", None),
+        (200, b"0", "close"),
+    ]
+
+
+def test_past_the_bound_an_unread_body_is_left_and_the_connection_closed() -> None:
+    # The rest is not waited for: the response says the connection closes,
+    # and it closes while most of the body is still unsent.
+    refusing = _replying("401 Unauthorized", _OK, [b"no"])
+    with _host_serving(refusing) as server:
+        client = connect(server.server_address[1])
+        client.settimeout(10)
+        client.sendall(_post(256 * 1024 + 1, b"x" * 10))
+        assert response(client) == (401, b"no", "close")
+        assert closed_by_server(client)
+
+
+@pytest.mark.parametrize(
+    "request_",
+    [
+        b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+        b"5\r\nhello\r\n0\r\n\r\n",
+        *(
+            _post(text, b"hello" + _GET)
+            for text in ("-1", "+5", "0x5", "1_0", "5x", "\xb2", "0" * 19 + "5")
+        ),
+    ],
+    # The superscript two is a digit to str.isdigit(), but not to int().
+    ids=["chunked", "-1", "+5", "0x5", "1_0", "5x", "superscript 2", "20 digits"],
+)
+def test_a_body_of_unknown_length_closes_its_connection(request_: bytes) -> None:
+    # Django's server reads no body under a Transfer-Encoding, and reads a
+    # Content-Length with int(), so that -1 reads nothing and 0x5 fails to
+    # 0: what is left would be read as the next request.
+    refusing = _replying("401 Unauthorized", _OK, [b"no"])
+    with _host_serving(refusing) as server:
+        received = _conversation(server.server_address[1], request_, _GET)
+    assert _replies(received) == [(401, b"no", "close")]
+
+
+class _Body:
+    """A request body of which ``sent`` bytes ever arrive."""
+
+    def __init__(self, sent: int) -> None:
+        self.left = sent
+        self.reads: list[tuple[int, int]] = []
+
+    def read(self, size: int, /) -> bytes:
+        # A read that found the end is the last: the client sends no more.
+        assert not self.reads or self.reads[-1][1] > 0, "read after the end"
+        piece = min(size, self.left)
+        self.reads.append((size, piece))
+        self.left -= piece
+        return b"x" * piece
+
+
+@given(unread=st.integers(0, 768 * 1024), short=st.integers(0, 128 * 1024))
+def test_an_unread_body_is_discarded_in_pieces_up_to_the_bound(
+    unread: int, short: int
+) -> None:
+    sent = max(unread - short, 0)
+    body = _Body(sent)
+    kept = _server._discard(body, unread)
+    # Each read asks for 64 KiB, or for what is left unread when that is less.
+    left = unread
+    for asked, got in body.reads:
+        assert asked == min(left, 64 * 1024)
+        left -= got
+    assert sent - body.left <= min(unread, 256 * 1024)
+    # The connection is kept only when the whole body was read; a longer
+    # one is not read at all.
+    assert kept is (unread <= 256 * 1024 and sent == unread)
+    if unread > 256 * 1024:
+        assert body.reads == []
+
+
+@pytest.mark.spec("APP-41")
+def test_a_response_that_ends_during_drain_says_its_connection_closes() -> None:
+    started, go = threading.Event(), threading.Event()
+
+    def held(environ: dict[str, Any], start: Callable[..., object]) -> list[bytes]:
+        started.set()
+        go.wait(_WAIT)
+        return _answer(environ, start)
+
+    with _host_serving(held) as server:
+        client = connect(server.server_address[1])
+        send(client, "/")
+        assert started.wait(_WAIT)
+        assert server.connections.drain() == 1
+        go.set()
+        assert response(client) == (200, b"ok", "close")
+        assert closed_by_server(client)
+
+
+class _Recorder:
+    """A server that answers every request and keeps the environ it handed
+    its app.
+    """
+
+    def __init__(self, server: ThreadedWSGIServer) -> None:
+        self.server = server
+        self.seen: queue.Queue[dict[str, Any]] = queue.Queue()
+        server.set_app(self._app)
+        self.thread = threading.Thread(target=server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def _app(
+        self, environ: dict[str, Any], start: Callable[..., object]
+    ) -> list[bytes]:
+        self.seen.put(environ)
+        return _answer(environ, start)
+
+    def environ(self, *fields: str) -> dict[str, str]:
+        """The CGI variables the app is handed for a GET with the field
+        lines, each sent as written in Latin-1.
+        """
+        head = "".join(f"{field}\r\n" for field in ("GET / HTTP/1.1", *fields))
+        port = self.server.server_address[1]
+        with socket.create_connection(("127.0.0.1", port), timeout=_WAIT) as sock:
+            sock.sendall(f"{head}\r\n".encode("latin-1"))
+            assert response(sock)[0] == 200
+        environ = self.seen.get(timeout=_WAIT)
+        return {
+            key: value
+            for key, value in environ.items()
+            if not key.startswith("wsgi.") and key != "SERVER_PORT"
+        }
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(10)
+
+
+@pytest.fixture(scope="module")
+def recorders() -> Iterator[tuple[_Recorder, _Recorder]]:
+    """The host's server, and Django's development server it is built on."""
+    host = _Recorder(_server.listen("127.0.0.1", 0, ipv6=False))
+    django = _Recorder(ThreadedWSGIServer(("127.0.0.1", 0), WSGIRequestHandler))
+    try:
+        yield host, django
+    finally:
+        host.close()
+        django.close()
+
+
+# Each character str.strip() removes that HTTP does not count as whitespace.
+_NOT_OWS = [c for c in map(chr, range(256)) if c.isspace() and c not in " \t\r\n"]
+
+
+@pytest.mark.spec("HTTP-21")
+@pytest.mark.parametrize("other", ["\xa0", "\x85", "\x1f"])
+def test_the_host_trims_a_field_value_of_sp_and_htab_only(
+    recorders: tuple[_Recorder, _Recorder], other: str
+) -> None:
+    # Python's server strips every Unicode whitespace character from each
+    # end of a value, so a value that ends in one read as if it held none.
+    host, _ = recorders
+    environ = host.environ(
+        f"Neolith-Timeout: \t1000{other} \t",
+        f'Idempotency-Key: {other}"k"',
+    )
+    assert environ["HTTP_NEOLITH_TIMEOUT"] == f"1000{other}"
+    assert environ["HTTP_IDEMPOTENCY_KEY"] == f'{other}"k"'
+
+
+@pytest.mark.spec("HTTP-21")
+@given(
+    value=st.text(
+        st.sampled_from([" ", "\t", *_NOT_OWS])
+        | st.characters(codec="latin-1", exclude_characters="\r\n"),
+        max_size=12,
+    )
+)
+@settings(max_examples=60, deadline=None)
+def test_every_field_value_reaches_the_app_with_only_ows_trimmed(
+    recorders: tuple[_Recorder, _Recorder], value: str
+) -> None:
+    host, _ = recorders
+    assert host.environ(f"X-Probe: {value}")["HTTP_X_PROBE"] == value.strip(" \t")
+
+
+@pytest.mark.parametrize(
+    ("lines", "read"),
+    [
+        # A field folded onto lines that hold only whitespace: RFC 9112,
+        # section 5.2, reads a fold as SP, and Python's parser keeps it.
+        (["X-Probe: a", " ", "\t"], "a"),
+        (["X-Probe: a", " b"], "a\r\n b"),
+        (["X-Probe: a\xa0 ", "x-probe: \tb\x85"], "a\xa0,b\x85"),
+    ],
+)
+def test_the_host_trims_a_folded_or_repeated_field_s_ends(
+    recorders: tuple[_Recorder, _Recorder], lines: list[str], read: str
+) -> None:
+    host, _ = recorders
+    assert host.environ(*lines)["HTTP_X_PROBE"] == read
+
+
+@given(
+    fields=st.lists(
+        st.tuples(
+            st.sampled_from(
+                [
+                    "X-Probe",
+                    "x-probe",
+                    "Http-X-Probe",
+                    "X_Probe",
+                    "Path-Info",
+                    "Request-Method",
+                    "Content-Type",
+                ]
+            ),
+            st.text(
+                st.characters(codec="latin-1", exclude_characters="\r\n").filter(
+                    lambda c: not c.isspace()
+                )
+                | st.sampled_from(" \t"),
+                max_size=8,
+            ),
+        ),
+        max_size=5,
+    )
+)
+@settings(max_examples=60, deadline=None)
+def test_the_host_sets_each_cgi_variable_as_django_s_server_does(
+    recorders: tuple[_Recorder, _Recorder], fields: list[tuple[str, str]]
+) -> None:
+    # Where the two trims agree, which variable each field sets, a repeated
+    # one joined, an underscore one dropped, is Django's server's own.
+    if sum(name == "Content-Type" for name, _ in fields) > 1:
+        fields = [field for field in fields if field[0] != "Content-Type"]
+    lines = [f"{name}: {value}" for name, value in fields]
+    host, django = recorders
+    assert host.environ(*lines) == django.environ(*lines)
 
 
 @pytest.mark.spec("APP-44")

@@ -105,9 +105,10 @@
     "name": "wire_malformed_principal_is_invalid_argument",
     "part": "wire",
     "state": "A host provides reference.v1, with the app reference_caller on its allow-list of apps that may assert a principal. The apps reference_caller and reference_stranger each hold a shared-secret key the host accepts.",
-    "procedure": "1. POST /reference/v1/seen with Content-Type application/json, its Content-Length, Accept-Encoding identity and a valid shared-secret token for reference_caller, the body {}, and Neolith-Principal holding in turn: an empty value, text outside base64url, an object without subject, one with an empty subject, one with a member beside issuer, subject and claims, one with subject twice, and spec 03's example followed by =.",
+    "procedure": "1. POST /reference/v1/seen with Content-Type application/json, its Content-Length, Accept-Encoding identity and a valid shared-secret token for reference_caller, the body {}, and Neolith-Principal holding in turn: an empty value, text outside base64url, an object without subject, one with an empty subject, one with a member beside issuer, subject and claims, one with subject twice, spec 03's example followed by =, and spec 03's example followed in turn by U+00A0, U+0085, U+001F, U+000B, U+000C and U+001C.",
     "expected": "Each has status 400 and a neolith error body of kind invalid_argument.",
     "requirements": [
+      "HTTP-21",
       "HTTP-46"
     ]
   },
@@ -128,7 +129,7 @@
     "name": "wire_context_header_outside_its_form_is_400",
     "part": "wire",
     "state": "A host provides reference.v1, with the app reference_caller on its allow-list of apps that may assert a principal. The apps reference_caller and reference_stranger each hold a shared-secret key the host accepts.",
-    "procedure": "1. POST /reference/v1/seen with Content-Type application/json, its Content-Length, Accept-Encoding identity and a valid shared-secret token for reference_caller and the body {}, with in turn Neolith-Timeout 0050, 0, 12345678901, 1.5, an empty value and 10 00; and Idempotency-Key k (unquoted), \"\", a key of 256 characters, \"k\";a=1, a key of 256 characters once unescaped, and a key holding U+00E9.",
+    "procedure": "1. POST /reference/v1/seen with Content-Type application/json, its Content-Length, Accept-Encoding identity and a valid shared-secret token for reference_caller and the body {}, with in turn Neolith-Timeout 0050, 0, 12345678901, 1.5, an empty value and 10 00; and Idempotency-Key k (unquoted), \"\", a key of 256 characters, \"k\";a=1, a key of 256 characters once unescaped, and a key holding U+00E9; and Neolith-Timeout 1000 and Idempotency-Key \"k\", each with U+00A0, U+0085, U+001F, U+000B, U+000C or U+001C in turn before it and after it.",
     "expected": "Each has status 400 and a neolith error body of kind invalid_argument.",
     "requirements": [
       "HTTP-21",
