@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from packaging.requirements import Requirement
 from packaging.version import Version
 
@@ -16,6 +17,10 @@ LOCKS = REPO / ".github" / "locks"
 PIP_INSTALL = re.compile(r"pip(?:3)? install\b[^\n]*")
 # The Python each lock is made for (scripts/lock.sh).
 DOCS_ENV = {"python_version": "3.13", "python_full_version": "3.13.0"}
+LINT_ENV = {"python_version": "3.12", "python_full_version": "3.12.0"}
+# How uv names a requirement that pyproject.toml or an input file makes, in
+# the "# via" lines of a lock.
+ROOT_SOURCE = re.compile(r"^(?:-r \S+|django-neolith \(pyproject\.toml(?::\w+)?\))$")
 
 
 def _entries(path: Path) -> list[list[str]]:
@@ -69,7 +74,49 @@ def _satisfied(
     return problems
 
 
-@pytest.mark.parametrize("name", ["docs.txt", "build-tools.txt"])
+def _input(name: str) -> list[str]:
+    """The requirements of an input file in .github/locks."""
+    text = (LOCKS / name).read_text(encoding="utf-8")
+    return [line for line in text.splitlines() if line and not line.startswith("#")]
+
+
+def _name(text: str) -> str:
+    return Requirement(text).name.lower().replace("_", "-")
+
+
+def _via(entry: list[str]) -> list[str]:
+    """What an entry of a uv lock is there for: the sources its "# via"
+    annotation names, inline or one per line after it."""
+    sources: list[str] = []
+    for line in entry[1:]:
+        text = line.strip()
+        if text.startswith(("# via", "#   ")):
+            sources.append(text.removeprefix("# via").removeprefix("#").strip())
+    return [source for source in sources if source]
+
+
+def _lint_roots() -> list[str]:
+    """What the lint lock is made from (scripts/lock.sh): lint.in, the runtime
+    dependencies, and the lint and test groups, which mypy reads."""
+    pyproject = _pyproject()
+    return [
+        *_input("lint.in"),
+        *pyproject["project"]["dependencies"],
+        *pyproject["dependency-groups"]["lint"],
+        *pyproject["dependency-groups"]["test"],
+    ]
+
+
+def _lint_job_installs() -> list[str]:
+    """Each pip install command of the CI lint job."""
+    workflow = yaml.safe_load(
+        (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    )
+    commands = [step.get("run", "") for step in workflow["jobs"]["lint"]["steps"]]
+    return [m[0] for command in commands for m in PIP_INSTALL.finditer(command)]
+
+
+@pytest.mark.parametrize("name", ["docs.txt", "build-tools.txt", "lint.txt"])
 def test_every_locked_package_is_pinned_and_hashed(name: str) -> None:
     versions, unhashed = _locked(LOCKS / name)
     assert versions
@@ -109,6 +156,43 @@ def test_the_docs_lock_holds_nothing_the_docs_do_not_need() -> None:
         )
 
 
+def test_the_lint_lock_satisfies_the_lint_group_and_what_mypy_reads() -> None:
+    """A change to the lint or test group, the runtime dependencies or
+    lint.in without ``scripts/lock.sh`` fails here."""
+    locked, _ = _locked(LOCKS / "lint.txt")
+    assert _satisfied(_required(_lint_roots(), LINT_ENV), locked) == []
+
+
+def test_the_lint_lock_holds_nothing_the_lint_job_does_not_need() -> None:
+    """Dropping a lint or test requirement without refreshing the lock leaves
+    a stale package: a package the lock holds for pyproject.toml or lint.in
+    alone must still be asked for there, and one held for another package
+    needs that package locked."""
+    roots = {_name(text) for text in _lint_roots()}
+    locked, _ = _locked(LOCKS / "lint.txt")
+    for entry in _entries(LOCKS / "lint.txt"):
+        name = _name(entry[0].rstrip(" \\"))
+        sources = _via(entry)
+        assert sources, f"{name} is locked and nothing requires it"
+        packages = [s for s in sources if not ROOT_SOURCE.match(s)]
+        assert set(packages) <= set(locked), f"{name}: {packages}"
+        if not packages:
+            assert name in roots, f"{name} is locked and nothing requires it"
+
+
+def test_the_lint_job_installs_its_tools_from_the_lint_lock() -> None:
+    """ruff, mypy, the stubs and what mypy reads come from the lock, by
+    version and hash, so a release of any of them cannot turn the job red;
+    the project goes in without its dependencies and without an isolated
+    build. A ranged install in the lint job fails here."""
+    installs = _lint_job_installs()
+    assert any("--require-hashes -r .github/locks/lint.txt" in i for i in installs)
+    for install in installs:
+        assert "--require-hashes -r .github/" in install or (
+            "--no-deps" in install and "--no-build-isolation" in install
+        ), install
+
+
 def test_the_build_lock_has_the_tools_and_a_backend_pyproject_accepts() -> None:
     locked, _ = _locked(LOCKS / "build-tools.txt")
     wanted = [
@@ -132,15 +216,15 @@ def test_every_pip_install_that_builds_what_we_publish_is_hash_checked(
     path: str,
 ) -> None:
     """The release workflow and the docs build install from a lock, or install
-    the project alone. The CI test and lint jobs stay ranged on purpose."""
-    ranged = ("--group dev", "--group test", "--upgrade pip")
+    the project alone. The CI test job stays ranged on purpose."""
+    ranged = ("--group test", "--upgrade pip")
     text = "\n".join(
         line
         for line in (REPO / path).read_text(encoding="utf-8").splitlines()
         if not line.lstrip().startswith("#")
     )
     # The smoke test installs the built wheel with a ranged Django, as a user
-    # does, and the lint and test jobs install the dev and test groups ranged.
+    # does, and the test job installs the test group ranged.
     lines = [
         m[0]
         for m in PIP_INSTALL.finditer(text)
