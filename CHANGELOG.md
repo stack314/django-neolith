@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-22
+
+### Fixed
+
+- `neolith run` trims only SP and HTAB from either end of a header value (spec 03, HTTP-21). It stripped every Unicode whitespace character, so `Neolith-Timeout: 1000` followed by U+00A0 was read as `1000`. `runserver` and the test live server are unchanged.
+- `neolith run` says `Connection: close` on every response after which it closes the connection, also once Drain has begun, and keeps the connection after a 204 or 304. A request body the app left unread is read and dropped in pieces, up to 256 KiB; past that, or when its length is unknown, the connection is closed, where Django's server read the whole rest in one read. `docs/django-host.md` describes what this means for a client that writes a longer body whole before it reads the answer.
+- A connector that routes among several transports refuses, with `TypeError`, a transport whose `call` takes `connect_by=` with no default. The connector leaves `connect_by` out when no share of the deadline applies, so every such call ended `internal`.
+- Under ASGI, a contract call whose caller went away while its action ran is logged as `not sent: the request was cancelled`, at the same level, instead of with a status nothing received. Every response line of the `neolith.calls` logger carries a `sent` field in its `extra`.
+
 ## [0.1.1] - 2026-12-14
 
 ### Changed
@@ -115,7 +124,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Each app's database (spec 05, [ADR 0009](docs/adr/0009-one-database-alias-per-app.md)): a hosted app that declares the `database` resource lives on its own alias, named by its label. `neolith.routers.AppRouter` keeps its models there and sends every other label to `default`, from labels alone: reads, writes and migrations go to the label's home, and relations are allowed only within one home, so two apps cannot share a transaction. Set-up refuses a hosted app with models and no `database` (`neolith.E014`) and a table name that `default`'s backend shortened (`neolith.E017`).
 - Runtime dependency on Pydantic v2 ([ADR 0006](docs/adr/0006-contracts-are-typed-and-published-as-openapi.md)).
 
-[Unreleased]: https://github.com/stack314/django-neolith/compare/v0.1.1...release/0.1.2
+[Unreleased]: https://github.com/stack314/django-neolith/compare/v0.1.2...main
+[0.1.2]: https://github.com/stack314/django-neolith/releases/tag/v0.1.2
 [0.1.1]: https://github.com/stack314/django-neolith/releases/tag/v0.1.1
 [0.1.0]: https://github.com/stack314/django-neolith/releases/tag/v0.1.0
 [0.1.0a4]: https://github.com/stack314/django-neolith/releases/tag/v0.1.0a4

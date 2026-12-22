@@ -22,7 +22,7 @@
 
 </div>
 
-**Status: beta (0.1.1). The API may change before 1.0.**
+**Status: beta (0.1.2). The API may change before 1.0.**
 
 ```
 pip install django-neolith
