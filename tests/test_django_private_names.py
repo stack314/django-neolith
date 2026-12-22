@@ -4,9 +4,9 @@ A Django release may rename or remove any of them without notice, and neolith
 caps no version (ADR 0012). When one goes, the test here that fails says which
 name it was, which module of neolith uses it and what to read again. The names
 are those that start with an underscore or are read from a code object, the
-undocumented ones neolith overrides, replaces or reads with a default, so that
-nothing raises when they go, and the methods whose bodies it copies or
-replaces.
+undocumented ones neolith overrides, replaces, reads with a default or reads
+where an error is caught, so that nothing says so when they go, and the methods
+whose bodies it copies or replaces.
 """
 
 from __future__ import annotations
@@ -28,20 +28,23 @@ import django
 import pytest
 from django.apps import AppConfig
 from django.apps.registry import Apps
-from django.conf import LazySettings
+from django.conf import LazySettings, Settings
 from django.contrib.contenttypes.fields import GenericForeignKey
 from django.core.handlers import wsgi
 from django.core.servers import basehttp
 from django.db import models
 from django.db.backends.base.base import BaseDatabaseWrapper
-from django.db.migrations import executor, loader
+from django.db.migrations import Migration, executor, loader
+from django.db.migrations.exceptions import NodeNotFoundError
+from django.db.migrations.graph import MigrationGraph
 from django.http import HttpRequest, HttpResponse, StreamingHttpResponse
 from django.test.utils import isolate_apps
+from django.urls import include, path
 from django.utils.log import log_response
 from django.views import View
 from django.views.debug import ExceptionReporter
 
-from neolith import _compat, _serving
+from neolith import _compat, _databases, _serving
 
 SERVER = "django/core/servers/basehttp.py"
 WSGIREF = "wsgiref/handlers.py"
@@ -66,6 +69,16 @@ def test_settings_wrapped() -> None:
     _compat.unconfigure(held)
     assert not held.configured, _gone(
         "LazySettings._wrapped", "_compat.py", "django/conf/__init__.py"
+    )
+
+
+def test_settings_module(monkeypatch: pytest.MonkeyPatch) -> None:
+    module: Any = types.ModuleType("private_names_settings")
+    module.TIME_ZONE = ""  # Django sets the process's time zone to any other
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    held = Settings(module.__name__)
+    assert getattr(held, "SETTINGS_MODULE", None) == module.__name__, _gone(
+        "Settings.SETTINGS_MODULE", "_check.py and host.py", "django/conf/__init__.py"
     )
 
 
@@ -154,7 +167,58 @@ def test_populate_local(populate_locals: dict[str, Any], name: str) -> None:
     )
 
 
-# Views and the admin
+def test_import_models_is_called() -> None:
+    called: list[str] = []
+
+    class Probe(AppConfig):
+        path = ""
+
+        def import_models(self) -> None:
+            called.append(self.label)
+            super().import_models()
+
+    Apps([Probe("probe", types.ModuleType("probe"))])
+    assert called == ["probe"], _gone(
+        "AppConfig.import_models, which Apps.populate calls,",
+        "_declaration.py",
+        "django/apps/registry.py and django/apps/config.py",
+    )
+
+
+# URLs, views and the admin
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "URLResolver.urlconf_module",
+        "URLResolver.url_patterns",
+        "URLResolver.pattern",
+        "URLPattern.pattern",
+        "URLPattern.callback",
+    ],
+)
+def test_url_attribute(name: str) -> None:
+    def page(request: HttpRequest) -> HttpResponse:
+        return HttpResponse()
+
+    urlconf: Any = types.ModuleType("private_names_urls")
+    entry = path("page/", page)
+    urlconf.urlpatterns = [entry]
+    kind, _, attribute = name.partition(".")
+    held = {"URLResolver": path("in/", include(urlconf)), "URLPattern": entry}[kind]
+    assert type(held).__name__ == kind
+    found = getattr(held, attribute, None)
+    expected = {
+        "URLResolver.urlconf_module": urlconf,
+        "URLResolver.url_patterns": [entry],
+        "URLResolver.pattern": "in/",
+        "URLPattern.pattern": "page/",
+        "URLPattern.callback": page,
+    }[name]
+    assert (str(found) if attribute == "pattern" else found) == expected, _gone(
+        name, "_check_views.py", "django/urls/resolvers.py"
+    )
 
 
 def test_as_view_code() -> None:
@@ -193,6 +257,7 @@ found = {
     "model_admin": vars(view).get("model_admin") is admin,
     "all_sites": site in getattr(sites, "all_sites", ()),
     "_registry": type(registry) is dict and registry == {ContentType: admin},
+    "model": vars(admin).get("model") is ContentType,
 }
 print(json.dumps(found))
 """
@@ -237,6 +302,14 @@ def test_admin_site(admin: dict[str, Any], key: str, name: str) -> None:
     )
 
 
+def test_admin_model(admin: dict[str, Any]) -> None:
+    assert admin["model"], _gone(
+        "ModelAdmin.model",
+        "_serving.py",
+        "ModelAdmin.__init__ in django/contrib/admin/options.py",
+    )
+
+
 # Models
 
 
@@ -266,6 +339,33 @@ def test_field_mti_inherited() -> None:
     )
 
 
+def test_generic_foreign_key_ct_field() -> None:
+    field = GenericForeignKey("kind", "key")
+    assert getattr(field, "ct_field", None) == "kind", _gone(
+        "GenericForeignKey.ct_field",
+        "_check_models.py",
+        "django/contrib/contenttypes/fields.py",
+    )
+
+
+def test_many_to_many_db_table() -> None:
+    field: Any = models.ManyToManyField("tests.Other", db_table="stated")
+    assert vars(field).get("db_table") == "stated", _gone(
+        "ManyToManyField.db_table",
+        "_checks.py",
+        "ManyToManyField.__init__ in django/db/models/fields/related.py",
+    )
+
+
+def test_many_to_many_through() -> None:
+    field: Any = models.ManyToManyField("tests.Other", through="tests.Between")
+    assert getattr(field.remote_field, "through", None) == "tests.Between", _gone(
+        "ManyToManyRel.through",
+        "_check_imports.py and _check_models.py",
+        "django/db/models/fields/reverse_related.py",
+    )
+
+
 # Migrations and connections
 
 
@@ -280,6 +380,40 @@ def test_loader_method_is_called(name: str) -> None:
     probe: Any = type("Probe", (loader.MigrationLoader,), {name: noted})
     probe(None)
     assert called, _gone(f"MigrationLoader.{name}", "_boot.py", LOADER)
+
+
+def test_loader_load_disk() -> None:
+    kind = loader.MigrationLoader
+    assert "load" in inspect.signature(kind).parameters, _gone(
+        "the load argument of MigrationLoader", "_boot.py", LOADER
+    )
+    assert callable(getattr(kind(None, load=False), "load_disk", None)), _gone(
+        "MigrationLoader.load_disk", "_boot.py", LOADER
+    )
+
+
+def test_missing_node_origin() -> None:
+    graph = MigrationGraph()
+    graph.add_node(("probe", "0002"), None)
+    migration = Migration("0002", "probe")
+    with pytest.raises(NodeNotFoundError) as raised:
+        graph.add_dependency(migration, ("probe", "0002"), ("probe", "0001"))
+    assert getattr(raised.value, "origin", None) is migration, _gone(
+        "NodeNotFoundError.origin",
+        "_boot.py",
+        "django/db/migrations/exceptions.py and django/db/migrations/graph.py",
+    )
+    assert getattr(migration, "app_label", None) == "probe", _gone(
+        "Migration.app_label", "_boot.py", "django/db/migrations/migration.py"
+    )
+
+
+def test_backend_vendor() -> None:
+    assert _databases.is_sqlite("django.db.backends.sqlite3"), _gone(
+        "DatabaseWrapper.vendor",
+        "_databases.py",
+        "django/db/backends/sqlite3/base.py",
+    )
 
 
 @pytest.mark.parametrize(
@@ -303,7 +437,13 @@ def test_connection_method(name: str, module: str) -> None:
 # The development server
 
 
-OVERRIDDEN = ["set_content_length", "cleanup_headers", "finish_content", "close"]
+OVERRIDDEN = [
+    "set_content_length",
+    "cleanup_headers",
+    "write",
+    "finish_content",
+    "close",
+]
 
 
 @pytest.fixture(scope="module")
@@ -315,10 +455,10 @@ def served() -> dict[str, object]:
     assert isinstance(kind, type), _gone("ServerHandler", "_server.py", SERVER)
     seen: dict[str, object] = {}
 
-    def noted(name: str) -> Callable[[Any], None]:
-        def method(self: object) -> None:
+    def noted(name: str) -> Callable[..., None]:
+        def method(self: object, *args: object) -> None:
             seen[name] = True
-            getattr(super(probe, self), name)()
+            getattr(super(probe, self), name)(*args)
 
         return method
 
@@ -410,6 +550,18 @@ def test_request_handler_method(name: str) -> None:
     )
 
 
+def test_disable_nagle_algorithm() -> None:
+    handler = getattr(basehttp, "WSGIRequestHandler", None)
+    told = _gone(
+        "WSGIRequestHandler.disable_nagle_algorithm, which setup reads,",
+        "_server.py",
+        "StreamRequestHandler in socketserver.py",
+    )
+    assert getattr(handler, "disable_nagle_algorithm", None) is False, told
+    setup = socketserver.StreamRequestHandler.setup
+    assert "disable_nagle_algorithm" in setup.__code__.co_names, told
+
+
 def test_threaded_server() -> None:
     told = _gone("ThreadedWSGIServer", "_server.py", SERVER)
     kind: Any = getattr(basehttp, "ThreadedWSGIServer", None)
@@ -479,7 +631,7 @@ COPIED = {
         loader,
         "_boot.py (_inconsistency) and _compat.py (all_replaced_applied)",
         LOADER,
-        # 6.1 moved the check of a squashed migration to all_replaced_applied.
+        # 6.0 moved the check of a squashed migration to all_replaced_applied.
         {
             "5.2": "0ce2f2653966e1f4bfbd086aaa8d3bd32baab7df00d21910d540050d1c9f0c2e",
             "6.1": "f643568454aac7c41f01e41659a2b12a44500b7f5f7d1790921228ffa46e6092",
