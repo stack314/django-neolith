@@ -17,6 +17,11 @@ from packaging.version import Version
 REPO = Path(__file__).resolve().parent.parent
 LOCKS = REPO / ".github" / "locks"
 PIP_INSTALL = re.compile(r"pip(?:3)? install\b[^\n]*")
+# A command word that installs Python packages: pip under any name, and the
+# installers that are not pip.
+INSTALLER = re.compile(
+    r"(?<![\w.$-])(?:pip[\d.]*|pipx|uvx?|easy_install|conda|mamba|micromamba)(?![\w.-])"
+)
 # Where CI installs each lock: CPython on Linux, with the Python the lock is
 # made for (scripts/lock.sh).
 LINUX = {
@@ -143,13 +148,17 @@ def _hash_checked(install: str) -> bool:
     return len(words) == len(set(words)) and set(words) in (project, project | {"-e"})
 
 
-def _lint_job_installs() -> list[str]:
-    """Each pip install command of the CI lint job."""
+def _lint_job_scripts() -> list[str]:
+    """The run script of each step of the CI lint job."""
     workflow = yaml.safe_load(
         (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     )
-    steps = workflow["jobs"]["lint"]["steps"]
-    return [i for step in steps for i in _installs(step.get("run", ""))]
+    return [step.get("run", "") for step in workflow["jobs"]["lint"]["steps"]]
+
+
+def _lint_job_installs() -> list[str]:
+    """Each pip install command of the CI lint job."""
+    return [i for script in _lint_job_scripts() for i in _installs(script)]
 
 
 @pytest.mark.parametrize("name", ["docs.txt", "build-tools.txt", "lint.txt"])
@@ -238,6 +247,18 @@ def test_the_lint_job_installs_its_tools_from_the_lint_lock() -> None:
     assert any("--require-hashes -r .github/locks/lint.txt" in i for i in installs)
     for install in installs:
         assert _hash_checked(install), install
+
+
+def test_the_lint_job_installs_with_pip_install_alone() -> None:
+    """The test above reads ``pip install`` commands only, so the lint job may
+    use no other installer (pipx, uv, uvx, conda) and no other spelling of
+    pip, which would install a ranged tool unseen."""
+    for script in _lint_job_scripts():
+        for line in script.replace("\\\n", " ").splitlines():
+            if line.lstrip().startswith("#"):
+                continue
+            for match in INSTALLER.finditer(line):
+                assert PIP_INSTALL.match(line, match.start()), line
 
 
 def test_the_build_lock_has_the_tools_and_a_backend_pyproject_accepts() -> None:
