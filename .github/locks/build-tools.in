@@ -5,5 +5,5 @@ pip
 build
 twine
 hatchling
-# The README render in docs/releasing.md.
+# Renders the README as PyPI will, to read it before a release.
 readme-renderer[md]
