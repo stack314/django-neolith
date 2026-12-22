@@ -2,7 +2,7 @@
 
 - **Status:** Proposed
 - **Date:** 2026-12-22
-- **Answers:** [0028](0028-the-http-transport-uses-the-standard-library-only.md)'s open question 5 (Decisions 1 to 6 here).
+- **Answers:** [0028](0028-the-http-transport-uses-the-standard-library-only.md)'s open question 5 (Decisions 1 to 7 here; Decision 7 declines the spec 02 requirement that question expected).
 - **Narrows:** nothing. The report changes no outcome of a call and no order of checks (only a filter that an adopter sets to raise it does, Decision 4), so the sentences of 0017, 0023 and 0028 quoted below stand as written.
 - **Leaves unchanged:** every requirement ID; 0028's open questions 3 and 4 (the async transport's parser, and `thread_sensitive=False` for remote fan-out); the async connector (#268).
 
@@ -30,7 +30,7 @@ Django was read at 5.2 (its `stable/5.2.x` branch) and 6.1.4, asgiref at 3.14.0,
 5. **Django warns about a mismatch it can serve.** A `StreamingHttpResponse` whose iterator is of the other kind than the server needs is served, after `warnings.warn(..., Warning, stacklevel=2)` (`django/http/response.py`, `StreamingHttpResponse.__iter__` and `__aiter__`).
 6. **asgiref** refuses `async_to_sync` in a thread with a running loop: `RuntimeError`, "You cannot use AsyncToSync in the same thread as an async event loop - just await the async function directly." (`asgiref/sync.py`).
 7. **Python.** asyncio reports a step that holds the loop for 0.1 seconds or more (`slow_callback_duration`) with a record at `WARNING` on the `asyncio` logger, only in debug mode, which is off by default (`asyncio/base_events.py`). It reports a coroutine that was never awaited with a `RuntimeWarning`, through `warnings` (`warnings.py`, `_warn_unawaited_coroutine`). The [`warnings` documentation](https://docs.python.org/3/library/warnings.html) describes `RuntimeWarning` as the "Base class for warnings about dubious runtime behavior", and says a `DeprecationWarning` is "ignored by default, unless triggered by code in `__main__`". Its default action prints "the first occurrence of matching warnings for each location (module + line number)". What it has shown is remembered by text, category and line, and forgotten when the filters change (`warnings.py`, `warn_explicit`).
-8. **What a warning of a library does** *(probes, with a stand-in for the connector)*. Under Python's default filters, a `RuntimeWarning` subclass issued with `warnings.warn(..., skip_file_prefixes=...)` was printed once for three calls from one line, and once more for a call from another line, each time with the calling code's file and line. One line that issued two different messages was printed twice, and a line already shown was printed again after any change of the filters, a `warnings.catch_warnings()` block among them. Python keeps what it has shown in the calling module (`__warningregistry__`); the library keeps nothing. A `DeprecationWarning` subclass issued the same way printed nothing. Under a filter that makes the category an error, the call raised; under one that ignores it, nothing was printed and the call was made. pytest lists a warning in its summary by default, and fails the test under `filterwarnings = error` ([pytest, capturing warnings](https://docs.pytest.org/en/stable/how-to/capture-warnings.html)), which is how this repository's own suite is configured. A filter that names a category of a package other than Python's own works in pytest's configuration, and is ignored in `PYTHONWARNINGS`, with "invalid module name", because Python reads that variable before it can import the package. Asking for the running loop cost about 0.3 µs with no loop, and asking and warning again from a line already reported cost about 0.7 µs; the guide measures an in-process call at 0.12 ms.
+8. **What a warning of a library does** *(probes, with a stand-in for the connector)*. Under Python's default filters, a `RuntimeWarning` subclass issued with `warnings.warn(..., skip_file_prefixes=...)` was printed once for three calls from one line, and once more for a call from another line, each time with the calling code's file and line. One line that issued two different messages was printed twice, and a line already shown was printed again after any change of the filters, a `warnings.catch_warnings()` block among them. Django 6.1 enters such a block on each `QuerySet.values()` or `values_list()` call that is given an expression (`django/db/models/query.py`, `_values`): with one between them, five calls from one line were printed five times. Python keeps what it has shown in the calling module (`__warningregistry__`); the library keeps nothing. A `DeprecationWarning` subclass issued the same way printed nothing. Under a filter that makes the category an error, the call raised; under one that ignores it, nothing was printed and the call was made. pytest lists a warning in its summary by default, and fails the test under `filterwarnings = error` ([pytest, capturing warnings](https://docs.pytest.org/en/stable/how-to/capture-warnings.html)), which is how this repository's own suite is configured. A filter that names a category of a package other than Python's own works in pytest's configuration, and is ignored in `PYTHONWARNINGS`, with "invalid module name", because Python reads that variable before installed packages are on its path. Asking for the running loop cost about 0.3 µs with no loop, and asking and warning again from a line already reported cost about 0.7 µs; the guide measures an in-process call at 0.12 ms.
 9. **Other projects.** Playwright's synchronous API raises when it is entered in a thread whose loop is running: "It looks like you are using Playwright Sync API inside the asyncio loop. Please use the Async API instead." (`playwright/sync_api/_context_manager.py`). Home Assistant is an application with an event loop of its own, and its [developer documentation](https://contributors.home-assistant.io/core/internals/blocking-operations/) says a blocking call there "stalls all of Home Assistant until it returns". It logs such a call at `WARNING` once for each integration, file and line, and at `DEBUG` after that, and it raises `RuntimeError` for the two calls it marks strict, `time.sleep` and `http.client.HTTPConnection.putrequest` (`homeassistant/util/loop.py`, `homeassistant/block_async_io.py`).
 
 ### Forces
@@ -85,7 +85,7 @@ The message carries the contract version's identity and the action's name, and n
 
 Alternatives weighed:
 
-- **A log record on the `neolith` logger**, as the host logs its set-up warnings ([0022](0022-the-app-host-builds-settings-and-checks-before-it-serves.md) Decision 5: "Warnings are logged once on the `neolith.host` logger") and the HTTP transport logs each `unavailable`. Those tell a deployer about a configuration or an outage. This report is for the author of one line of code, and the place an author meets it first is a test run, where a log record fails no test, and pytest shows it only beside a test that failed for another reason. Logged per call, it is a line per request; logged once per line, it needs neolith to keep a table of lines (Decision 3). A deployer who wants warnings in the logs has Python's own switch, `logging.captureWarnings(True)`.
+- **A log record on the `neolith` logger**, as the host logs its set-up warnings ([0022](0022-the-app-host-builds-settings-and-checks-before-it-serves.md) Decision 5: "Warnings are logged once on the `neolith.host` logger") and the HTTP transport logs each `unavailable`. Those tell a deployer about a configuration or an outage. This report is for the author of one line of code, and the place an author meets it first is a test run, where a log record fails no test, and pytest shows it only beside a test that failed for another reason. Logged per call, it is a line per call with no filter of its own to thin it; logged once per line, it needs neolith to keep a table of lines (Decision 3). A deployer who wants warnings in the logs has Python's own switch, `logging.captureWarnings(True)`.
 - **A deprecation category** (`DeprecationWarning`, or `FutureWarning`). It would announce a removal, and none is decided (Decision 6). A `DeprecationWarning` subclass is also not shown by default outside `__main__` (Context, point 8), so a running server would print nothing.
 - **`UserWarning`, or the bare `Warning` Django uses.** Both are shown by default. Neither says what kind of problem it is, and an adopter could not filter this report apart from others without a class of its own.
 - **Both a warning and a log record.** One report in two places, with two ways to silence it.
@@ -94,7 +94,7 @@ Alternatives weighed:
 
 The connector issues the warning on every call that Decision 1 reports. Python's warning filter decides what becomes of it:
 
-- under Python's default filters, it is printed once in a process for each line of calling code and each action called from that line, and again only if the process changes its filters afterwards (Context, point 8);
+- under Python's default filters, it is printed once in a process for each line of calling code and each action called from that line, and once more after each change of the process's filters. Django 6.1 makes such a change in some queries (Context, point 8), so a server that runs them can print the same line many times, at worst once per call;
 - under a filter that makes the category an error, the call raises it (Decision 4);
 - under a filter that ignores the category, nothing is shown and the call is made.
 
@@ -102,14 +102,14 @@ neolith holds no table of lines, no flag and no lock for this, so it adds no sta
 
 Alternatives weighed:
 
-- **A table of reported lines in neolith**, as Home Assistant keeps (Context, point 9). It gives "once per line" for a log record as well. It is process-wide state with a lock, it grows with the calling code, and a test has to reset it.
+- **A table of reported lines in neolith**, as Home Assistant keeps (Context, point 9). It gives "once per line" for a log record as well, and keeps it when the filters change. It is process-wide state with a lock, it grows with the calling code, and a test has to reset it.
 - **Once per process.** One flag. Only the first line found would ever be named.
 
 ### 4. The report comes before the caller's step 1, and it is not one of the caller's checks
 
 The connector reports once it has the action and its one request (TRN-16), and before step 1 of 0017 Decision 9: before it looks for a call context, before it checks the calling app's declaration (TRN-40) and before it resolves a principal. 0017 Decision 9's steps follow in their order, unchanged, and each fails as it does today. So the call of 0023's Consequences, whose principal cannot be read in the event loop, is reported first and then fails with `internal`: the report names the line, and the host's log names the cause.
 
-The report refuses nothing. Under a filter that makes the category an error, Python raises the warning from the call, and no step has run: no search for the root's principal has started, so nothing is fixed for the root ([0023](0023-a-request-principal-comes-from-ordered-backends.md) Decision 5), nothing is sent, and the call does not count as made (TRN-32). What is raised is the warning itself, which is neither a `UsageError` nor a `ContractError`.
+The report refuses nothing. Under a filter that makes the category an error, Python raises the warning from the call, and no step has run: no search for the root's principal has started, so nothing is fixed for the root ([0023](0023-a-request-principal-comes-from-ordered-backends.md) Decision 5), nothing is sent, and the call does not count as made (TRN-32). What is raised is the warning itself, which is neither a `UsageError` nor a `ContractError`. If the calling code is itself an action and lets the warning escape, its own caller gets `internal`, as for any other exception ([0008](0008-typed-contract-errors-in-both-modes.md) Decision 3).
 
 Alternatives weighed:
 
@@ -118,7 +118,7 @@ Alternatives weighed:
 
 ### 5. Only Python's warning filter silences the report, and `DJANGO_ALLOW_ASYNC_UNSAFE` is not read
 
-The one control is a filter on the category, set in code with `warnings.filterwarnings` or in a test runner's configuration, for example `ignore::neolith.BlockingCallWarning` in pytest's `filterwarnings`. `PYTHONWARNINGS` and `python -W` cannot name the category (Context, point 8); they can name `RuntimeWarning`, which covers more than this report. neolith adds no key to `NEOLITH`, no argument to `connect()` or to a call, and reads no environment variable for it.
+The one control is a filter on the category, set in code with `warnings.filterwarnings` or in a test runner's configuration, for example `ignore::neolith.BlockingCallWarning` in pytest's `filterwarnings`. `PYTHONWARNINGS` and `python -W` cannot name the category of an installed package (Context, point 8); they can name `RuntimeWarning`, which covers more than this report. neolith adds no key to `NEOLITH`, no argument to `connect()` or to a call, and reads no environment variable for it.
 
 `DJANGO_ALLOW_ASYNC_UNSAFE` is not read. It is Django's switch for Django's own state (Context, point 4). Read here, one variable would mean two things, and an adopter who set it to quiet neolith's report would switch off Django's guard as well.
 
@@ -141,9 +141,9 @@ Alternatives weighed:
 
 ### 7. The specification gains nothing
 
-No requirement is added, changed or withdrawn, and no conformance case follows. The specification defines what a call's outcome is, and the report changes no outcome. Whether a call holds its caller's thread at all is the implementation's: spec 02 asks that a connector "return the action's reply" (TRN-16), not how the caller waits. Spec 02 mentions an event loop once, in a sentence that carries no requirement (after TRN-61); how a runtime schedules its work is each implementation's own. The report is behaviour of django-neolith, described in its guide and covered by its own tests.
+No requirement is added, changed or withdrawn, and no conformance case follows. The specification defines what a call's outcome is, and the report changes none. A process whose own filter raises the report departs, for the calls it raises on, from the outcomes and the order of checks that spec 02 gives (TRN-16, TRN-23, TRN-34); that is the filter's doing, and no setting of neolith's asks for it. Whether a call holds its caller's thread at all is the implementation's: spec 02 asks that a connector "return the action's reply" (TRN-16), not how the caller waits. Spec 02 mentions an event loop once, in a sentence that carries no requirement (after TRN-61); how a runtime schedules its work is each implementation's own. The report is behaviour of django-neolith, described in its guide and covered by its own tests.
 
-Alternative weighed: **a SHOULD in spec 02**, that an implementation whose calls block tells the author of a call made where it holds other work. It would be a requirement about one runtime's scheduling, written for one implementation, and the conformance suite could not run it once per transport ([0032](0032-the-conformance-suite-runs-each-case-once-per-transport.md)), since the report is made before a transport is chosen.
+Alternative weighed: **a SHOULD in spec 02**, that an implementation whose calls block tells the author of a call made where it holds other work. It would be a requirement about one runtime's scheduling, written for one implementation.
 
 Follows principles 6 (*visible failure over transparent calls*), 9 (*new and existing projects alike*), 10 (*Django-native over framework-new*) and 12 (*small core over broad features*), and K6.
 
@@ -151,8 +151,8 @@ Follows principles 6 (*visible failure over transparent calls*), 9 (*new and exi
 
 | The calling code | Under Python's default filters | Under a filter that makes the category an error |
 |---|---|---|
-| A call made where no loop is running: a sync view, a management command, a thread of its own, or through `sync_to_async` | Nothing new. | Nothing new. |
-| A call made where a loop is running: in a coroutine, an async view or an async body, or in a sync function one of them calls | The outcome it had on 0.1.2, and a warning on standard error, once in each process for each line of calling code and action (Decision 3), naming the file, the line, the contract version, the action and `sync_to_async`. | The call raises `neolith.BlockingCallWarning` before any of its steps. |
+| A call made where no loop is running: a sync view, a management command, a thread of its own, or through `sync_to_async` | Nothing new. | Nothing new from the call itself. If the action it reaches in-process makes a reported call and lets the warning escape, the call fails with `internal` (Decision 4). |
+| A call made where a loop is running: in a coroutine, an async view or an async body, or in a sync function one of them calls | The outcome it had on 0.1.2, and a warning on standard error, once for each line of calling code and action until the process's filters next change (Decision 3), naming the file, the line, the contract version, the action and `sync_to_async`. | The call raises `neolith.BlockingCallWarning` before any of its steps. |
 
 Under pytest's default settings, the warning is listed in the run's summary. A suite configured with `filterwarnings = error` is in the last column until the call is made through `sync_to_async` or the suite adds `ignore::neolith.BlockingCallWarning`.
 
@@ -162,7 +162,8 @@ What this record allows, in full: one public name, `neolith.BlockingCallWarning`
 
 - An author who calls a connector directly in async code learns it at the first test run or the first request, with the line and the remedy, where 0.1.2 said nothing.
 - No call that works on 0.1.2 gets another outcome under Python's default filters. Under a filter that makes warnings errors, the direct form raises; that is the filter doing what it was set to do, and one `ignore` line restores 0.1.2's behaviour.
-- A sync helper that several coroutines share is one line, so by default it is reported once, at the helper. An author finds its callers from the traceback that an error filter gives.
+- A sync helper that several coroutines share is one line, so by default the report names the helper and not the coroutines. An author finds its callers from the traceback that an error filter gives.
+- On a busy server, a line that calls directly can fill standard error where the process's filters keep changing (Decision 3). The remedy is the one the message names; until then, one `ignore` filter silences it.
 - The report costs each call one question to asyncio: about 0.3 µs where no loop is running, against 0.12 ms for an in-process call (Context, point 8). The build pull request measures it on the connector itself (K10).
 - An async view under WSGI, a script and a notebook that call directly are reported although they stall nobody else. The message says what is true there too: the loop is held until the call ends.
 - An action that runs in-process inside a reported call has its own calls reported, at lines of the provider's code that are not at fault. The first report, at the caller's line, is the one to act on; the others stop with it.
@@ -197,7 +198,7 @@ One pull request, into `release/0.2.0`. It marks this record Accepted and closes
 
 ## References
 
-- Django 5.2 and 6.1.4: `django/utils/asyncio.py` (`async_unsafe`), `django/http/response.py` (`StreamingHttpResponse.__iter__`, `__aiter__`), `django/core/checks/async_checks.py` (`async.E001`); [Asynchronous support, async safety](https://docs.djangoproject.com/en/6.1/topics/async/#async-safety).
+- Django 5.2 and 6.1.4: `django/utils/asyncio.py` (`async_unsafe`), `django/http/response.py` (`StreamingHttpResponse.__iter__`, `__aiter__`), `django/core/checks/async_checks.py` (`async.E001`); Django 6.1.4: `django/db/models/query.py` (`_values`); [Asynchronous support, async safety](https://docs.djangoproject.com/en/6.1/topics/async/#async-safety).
 - asgiref 3.14.0: `asgiref/sync.py` (`AsyncToSync.__call__`, `SyncToAsync`).
 - Python 3.13.5: `asyncio/base_events.py` (`slow_callback_duration`), `warnings.py` (`warn_explicit`, `_warn_unawaited_coroutine`); [`warnings`](https://docs.python.org/3/library/warnings.html), its categories, the default filter and `skip_file_prefixes`; [`logging.captureWarnings`](https://docs.python.org/3/library/logging.html#logging.captureWarnings); [Developing with asyncio, debug mode](https://docs.python.org/3/library/asyncio-dev.html#debug-mode).
 - pytest: [How to capture warnings](https://docs.pytest.org/en/stable/how-to/capture-warnings.html).
