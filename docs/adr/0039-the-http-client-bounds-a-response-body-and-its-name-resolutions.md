@@ -104,7 +104,7 @@ The client judges a response against 0028's response table as it reads it, as to
 
 The table comes first for what the client has read when it refuses. A line of a chunked body's framing is judged against the table before it is counted. So a chunked body whose fault the client reads before the limit is reached is outside the table, as today, and so is one whose line the table does not admit, even where that line's bytes would also pass the limit.
 
-A fault in the part of a body the client does not read is not seen. A response that declares a length above the limit and then closes, resets or ends without a TLS `close_notify` is refused for its length. In 0.1 the client read on, found that the body ended early, and held the response outside the table. In the same way, a body that runs to the end of the connection and passes the limit is refused before its end is seen.
+A fault in the part of a body the client does not read is not seen, whatever the framing. A response that declares a length above the limit is refused for its length, whether or not that many bytes would have come. A chunked body is refused at the line that takes the count above the limit, whatever follows that line. A body that runs to the end of the connection is refused at the receive that passes the limit, however the connection then ends. In 0.1 the client read on, met the fault, and held the response outside the table.
 
 The connection is then closed, never pooled: 0028 Decision 4 already returns a connection "only after a final response inside the admitted table, read in full". The client takes from the socket at most the limit and 131072 bytes of any body, which is one line of framing and one receive, of 65536 bytes each. A deadline that passes first still ends the call with `timeout` (TRN-38, TRN-64).
 
@@ -131,13 +131,18 @@ So an idempotent call whose reply is over the limit does not move to the next pr
 
 `internal` is not retry safe, which is right here: a second try gets the same reply.
 
-One class of response that failed in 0.1 now fails with another kind: a success response whose body is above the limit and has a fault in the part the client no longer reads. It has three forms:
+Some calls that failed in 0.1 now fail with another kind, because the client refuses a body above the limit without reading the rest of it (Decision 2):
 
-- a declared length above the limit, followed by a reset or a close before that length;
-- a body to the end of the connection that passes the limit and then ends by a reset or, over `https`, without a TLS `close_notify`;
-- a chunked body with a line the table does not admit after the chunk that passes the limit.
+- **A success response with a fault in the part the client no longer reads.** It was outside 0028's table: `unavailable`, which moved an idempotent call. It is `internal` now, and does not move the call. The caller cannot tell it from a reply that would have arrived whole without reading the body it refuses. The fault is whatever the table refuses in the rest of a body, and the framing says what that can be:
+  - with a declared length, an end before that length;
+  - with a chunked body, an end before the end of its trailer section, a chunk-size line or a trailer line the table does not admit, a chunk's data not followed by CRLF, or more than 100 trailer fields;
+  - with a body to the end of the connection, a reset or, over `https`, a close without a TLS `close_notify`. Any other close is that body's own end, and no fault.
 
-Each was outside 0028's table in 0.1: `unavailable`, which moved an idempotent call. Each is refused for the limit now, before the fault is seen (Decision 2), so it is `internal` and does not move. The caller cannot tell it from a reply that would have arrived whole without reading the body it refuses.
+  In the first two, an end is a reset, a close or, over `https`, a close without a TLS `close_notify`.
+- **A response the client refuses before the deadline, and in 0.1 was still reading at the deadline.** The call ended with `timeout`, which never moves a call. It now ends at the refusal, with the kind its status gives: `internal`, or `unavailable`, which moves an idempotent call.
+- **An error response whose neolith error body is above the limit.** The call ended with the kind that body gave it. It now ends with `unavailable`, as said above.
+
+A response of any other status with such a fault was `unavailable` and still is.
 
 This narrows two records.
 
@@ -249,7 +254,13 @@ No case is added to the neutral case files. HTTP-new-r1 is a MAY, so it binds no
 - a chunked body is refused at the chunk that would pass the limit, with that chunk's data never sent; one of one-byte chunks is refused by its size lines; one is refused by its trailer section;
 - a chunked body with a chunk-size line the table does not admit, read before the limit is reached, is outside the table, as today; so is one whose inadmissible line would also pass the limit;
 - a body to the end of the connection is refused at the receive that passes the limit;
-- a response that declares a length above the limit, and whose stand-in then closes, is refused for its length, not held outside the table; so is a body to the end of the connection that passes the limit and is then reset, and a chunked body with an inadmissible line after the chunk that passes the limit; a body within the limit that ends early is outside the table, as today;
+- a body with a fault past the point where the client refuses it is refused for the limit, not held outside the table. The cases are Decision 3's:
+  - a declared length above the limit, whose stand-in then closes, and one whose stand-in then resets;
+  - a chunked body whose stand-in, after the chunk-size line that passes the limit, closes, resets, sends a chunk-size line the table does not admit, or sends a chunk's data with no CRLF after it;
+  - a chunked body refused at a trailer line, whose stand-in then closes, resets, sends a trailer line the table does not admit, or sends more than 100 trailer fields;
+  - a body to the end of the connection that passes the limit and is then reset;
+  - over TLS, one body of each framing whose connection closes without `close_notify` after the point of refusal;
+- a body within the limit that ends early is outside the table, as today, in each framing;
 - in each refusal the client has taken from the socket no more than the limit and 131072 bytes of the body, the connection is closed, and the next call opens a new one;
 - a `204` and a `304` with a `Content-Length` above the limit are read as they are today;
 - a response with two `Content-Length` fields, one above the limit, is outside the table, as today;
@@ -261,9 +272,10 @@ No case is added to the neutral case files. HTTP-new-r1 is a MAY, so it binds no
 - a 200 over the limit is `internal`, with the trace identifier in the message, and one log line that names the origin, the status, the limit, the key and the declared length;
 - a 503 over the limit is `unavailable`, with Decision 3's message and one `WARNING`;
 - a 422 with a neolith error body of exactly the limit ends the call with its kind, and one a byte longer is `unavailable`;
-- a 200 that declares a length above the limit, and whose connection then closes, is `internal`;
+- a 200 that declares a length above the limit, and whose connection then closes, is `internal`, and so is a chunked one whose connection closes after the chunk-size line that passes the limit;
 - no message to the caller carries the declared length;
-- under `local-first`, the two that are `internal` do not move an idempotent call, and the two that are `unavailable` do.
+- a 200 and a 503 that declare a length above the limit, and whose stand-in then sends nothing more and keeps the connection open, end with `internal` and `unavailable` before a deadline that is far away;
+- under `local-first`, none of those that are `internal` moves an idempotent call, and each of those that are `unavailable` does.
 
 **The in-process transport** (Decision 4): with the limit set below a reply's size, the call returns the reply.
 
@@ -290,8 +302,9 @@ No case is added to the neutral case files. HTTP-new-r1 is a MAY, so it binds no
 
 ## What a host that works on 0.1.2 sees after upgrading
 
-- A call over HTTP whose response body is above 4194304 bytes fails, where it succeeded: with `internal` for a reply, and `unavailable` for an error response. The caller's log names `NEOLITH["REMOTE_REPLY_MAX_SIZE"]`. Setting the key to a larger number, or to `None`, restores 0.1's behaviour. This is a breaking change, and the pull request that builds it is marked so (G6).
+- A call over HTTP whose reply is above 4194304 bytes fails with `internal`, where it succeeded. One answered by a neolith error body above that size fails with `unavailable`, where it failed with that error's kind, and an idempotent call then moves under `local-first`. The caller's log names `NEOLITH["REMOTE_REPLY_MAX_SIZE"]`. Setting the key to a larger number, or to `None`, restores 0.1's behaviour. This is a breaking change, and the pull request that builds it is marked so (G6).
 - A success response over HTTP whose body is above the limit, and is cut short or malformed past the point where the client stops reading, fails with `internal`, where it failed with `unavailable`, and no longer moves an idempotent call (Decision 3).
+- A call over HTTP that ran to its deadline reading a body the client now refuses before then ends at the refusal, with `internal` for a success response and `unavailable` for any other, where it ended with `timeout` (Decision 3).
 - In-process calls do not change.
 - Behind a resolver that hangs, a caller's host holds at most four resolver threads per origin. While four are running, a call to that origin starts no fresh resolution: it uses the addresses of the first of the four to end, when that one found some, and otherwise starts its own once a place is free.
 - Nothing changes on the wire, and no provider needs a change.
@@ -317,7 +330,7 @@ Two pull requests into `release/0.2.0`, in this order. Both edit `src/neolith/_h
    - `src/neolith/_checks.py` and `src/neolith/_host.py` (the key, its row and its view);
    - `spec/03-http-transport.md`, `spec/02-transports.md` and `spec/06-conformance.md` (Decision 7);
    - `docs/django-host.md`;
-   - `tests/test_http_client.py`, `tests/test_http_transport.py`, `tests/test_connector.py` and `tests/test_host_settings.py` (Decision 8, all but the resolutions), and `tests/hosting.py`, whose list of the `NEOLITH` keys every unknown-key test reads;
+   - `tests/test_http_client.py`, `tests/test_http_tls.py`, `tests/test_http_transport.py`, `tests/test_connector.py` and `tests/test_host_settings.py` (Decision 8, all but the resolutions), and `tests/hosting.py`, whose list of the `NEOLITH` keys every unknown-key test reads;
    - this record and `docs/adr/README.md`, marked Accepted; 0008, 0028 and 0033, each with its `Narrowed by 0039` line, Decision 5 included.
 
    It closes #251. Its description has a *Breaking changes* section, which the changelog entry of the release is written from.
