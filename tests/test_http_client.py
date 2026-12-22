@@ -27,6 +27,7 @@ from neolith import _http
 from neolith._connector import _LATE, _NOT_SENT
 from neolith._context import now
 from neolith._http import ClientError, Origin, Pool, Pools, Response, exchange
+from tests import loopback
 from tests.http_peer import (
     BODY,
     FIELDS,
@@ -1052,10 +1053,8 @@ def test_localhost_is_resolved_and_reached(
 def test_ipv6_loopback_is_reached(
     server: Callable[[str], tuple[socket.socket, list[bytes]]],
 ) -> None:
-    try:
-        listener, _ = server("::1")
-    except OSError:
-        pytest.skip("this machine has no IPv6 loopback")
+    loopback.require_ipv6()
+    listener, _ = server("::1")
     pool = Pool(Origin.parse(f"http://[::1]:{listener.getsockname()[1]}"))
     assert call(pool) == Response(200, b"{}")
 

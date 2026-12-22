@@ -6,14 +6,13 @@ the one-shot commands, waiting on what the host prints, never on time (T3).
 import json
 import os
 import signal
-import socket
 import sys
 import textwrap
 from pathlib import Path
 
 import pytest
 
-from tests import serving
+from tests import loopback, serving
 
 # Not a secret: it only shows that the environment reaches the host.
 _WORD = "a-word-from-the-environment"
@@ -315,19 +314,10 @@ def test_a_line_printed_before_the_last_one_waited_for_can_still_be_waited_for(
         assert host.stop() == 0
 
 
-def _ipv6_loopback() -> bool:
-    try:
-        with socket.socket(socket.AF_INET6) as probe:
-            probe.bind(("::1", 0))
-    except OSError:
-        return False
-    return True
-
-
-@pytest.mark.skipif(not _ipv6_loopback(), reason="no IPv6 loopback here")
 def test_a_host_bound_to_ipv6_loopback_answers(
     tiny: tuple[Path, dict[str, str]],
 ) -> None:
+    loopback.require_ipv6()
     root, env = tiny
     _migrated(root, env)
     with serving.served(
