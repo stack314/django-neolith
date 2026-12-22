@@ -34,6 +34,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from neolith import _checks, _cli, _server
+from tests import loopback
 from tests.hosting import NEOLITH_KEYS
 
 DESK = "tests.run_apps.desk"
@@ -734,6 +735,8 @@ def test_an_address_in_use_stops_the_host(site: Site) -> None:
 def test_one_app_boots_alone_on_sqlite_and_stops(
     site: Site, served: Callable[..., Served], bind: str
 ) -> None:
+    if bind.startswith("["):
+        loopback.require_ipv6()
     site.deployer()
     migrated = site.migrate()
     assert migrated.returncode == 0, migrated.stderr
