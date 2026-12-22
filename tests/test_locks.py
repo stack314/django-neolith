@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -10,17 +11,28 @@ from typing import Any
 import pytest
 import yaml
 from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 from packaging.version import Version
 
 REPO = Path(__file__).resolve().parent.parent
 LOCKS = REPO / ".github" / "locks"
 PIP_INSTALL = re.compile(r"pip(?:3)? install\b[^\n]*")
-# The Python each lock is made for (scripts/lock.sh).
-DOCS_ENV = {"python_version": "3.13", "python_full_version": "3.13.0"}
-LINT_ENV = {"python_version": "3.12", "python_full_version": "3.12.0"}
+# Where CI installs each lock: CPython on Linux, with the Python the lock is
+# made for (scripts/lock.sh).
+LINUX = {
+    "sys_platform": "linux",
+    "platform_system": "Linux",
+    "os_name": "posix",
+    "platform_python_implementation": "CPython",
+    "implementation_name": "cpython",
+}
+DOCS_ENV = {**LINUX, "python_version": "3.13", "python_full_version": "3.13.0"}
+LINT_ENV = {**LINUX, "python_version": "3.12", "python_full_version": "3.12.0"}
 # How uv names a requirement that pyproject.toml or an input file makes, in
 # the "# via" lines of a lock.
-ROOT_SOURCE = re.compile(r"^(?:-r \S+|django-neolith \(pyproject\.toml(?::\w+)?\))$")
+ROOT_SOURCE = re.compile(
+    r"^(?:-[rc] \S+|django-neolith \(pyproject\.toml(?::[A-Za-z0-9._-]+)?\))$"
+)
 
 
 def _entries(path: Path) -> list[list[str]]:
@@ -35,8 +47,12 @@ def _entries(path: Path) -> list[list[str]]:
     return entries
 
 
-def _locked(path: Path) -> tuple[dict[str, Version], list[str]]:
-    """The versions a lock pins by name, and the entries with no hash."""
+def _locked(
+    path: Path, env: dict[str, str] | None = None
+) -> tuple[dict[str, Version], list[str]]:
+    """The versions a lock pins by name, and the entries with no hash. Given
+    an environment, an entry whose marker excludes it there is left out, as
+    pip leaves it out."""
     versions: dict[str, Version] = {}
     unhashed: list[str] = []
     for lines in _entries(path):
@@ -44,7 +60,10 @@ def _locked(path: Path) -> tuple[dict[str, Version], list[str]]:
         requirement = Requirement(head)
         specifiers = list(requirement.specifier)
         assert [spec.operator for spec in specifiers] == ["=="], head
-        name = requirement.name.lower().replace("_", "-")
+        name = canonicalize_name(requirement.name)
+        marker = requirement.marker
+        if env is not None and marker is not None and not marker.evaluate(env):
+            continue
         versions[name] = Version(specifiers[0].version)
         if not any("--hash=sha256:" in line for line in lines[1:]):
             unhashed.append(name)
@@ -65,8 +84,7 @@ def _satisfied(
 ) -> list[str]:
     problems = []
     for requirement in requirements:
-        name = requirement.name.lower().replace("_", "-")
-        version = locked.get(name)
+        version = locked.get(canonicalize_name(requirement.name))
         if version is None:
             problems.append(f"{requirement} is not in the lock")
         elif not requirement.specifier.contains(version, prereleases=True):
@@ -81,7 +99,7 @@ def _input(name: str) -> list[str]:
 
 
 def _name(text: str) -> str:
-    return Requirement(text).name.lower().replace("_", "-")
+    return canonicalize_name(Requirement(text).name)
 
 
 def _via(entry: list[str]) -> list[str]:
@@ -97,14 +115,32 @@ def _via(entry: list[str]) -> list[str]:
 
 def _lint_roots() -> list[str]:
     """What the lint lock is made from (scripts/lock.sh): lint.in, the runtime
-    dependencies, and the lint and test groups, which mypy reads."""
+    dependencies, and the lint and test groups, which mypy reads; and the
+    build backend, which installs the project there."""
     pyproject = _pyproject()
     return [
         *_input("lint.in"),
         *pyproject["project"]["dependencies"],
         *pyproject["dependency-groups"]["lint"],
         *pyproject["dependency-groups"]["test"],
+        *pyproject["build-system"]["requires"],
     ]
+
+
+def _installs(text: str) -> list[str]:
+    """Each pip install command in a script, its continued lines joined."""
+    return [m[0] for m in PIP_INSTALL.finditer(text.replace("\\\n", " "))]
+
+
+def _hash_checked(install: str) -> bool:
+    """A pip install from a hashed file in .github, or of the project alone,
+    with no dependencies and no isolated build (which would fetch the
+    backend from the index, unpinned)."""
+    words = shlex.split(install)[2:]
+    if len(words) == 3 and words[:2] == ["--require-hashes", "-r"]:
+        return words[2].startswith(".github/")
+    project = {"--no-deps", "--no-build-isolation", "."}
+    return len(words) == len(set(words)) and set(words) in (project, project | {"-e"})
 
 
 def _lint_job_installs() -> list[str]:
@@ -112,8 +148,8 @@ def _lint_job_installs() -> list[str]:
     workflow = yaml.safe_load(
         (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     )
-    commands = [step.get("run", "") for step in workflow["jobs"]["lint"]["steps"]]
-    return [m[0] for command in commands for m in PIP_INSTALL.finditer(command)]
+    steps = workflow["jobs"]["lint"]["steps"]
+    return [i for step in steps for i in _installs(step.get("run", ""))]
 
 
 @pytest.mark.parametrize("name", ["docs.txt", "build-tools.txt", "lint.txt"])
@@ -134,8 +170,9 @@ def test_the_docs_lock_satisfies_the_docs_group_and_what_it_imports() -> None:
         *pyproject["project"]["dependencies"],
         *pyproject["dependency-groups"]["docs"],
         *(line for line in constraint.splitlines() if not line.startswith("#")),
+        *pyproject["build-system"]["requires"],
     ]
-    locked, _ = _locked(LOCKS / "docs.txt")
+    locked, _ = _locked(LOCKS / "docs.txt", DOCS_ENV)
     assert _satisfied(_required(texts, DOCS_ENV), locked) == []
 
 
@@ -158,9 +195,21 @@ def test_the_docs_lock_holds_nothing_the_docs_do_not_need() -> None:
 
 def test_the_lint_lock_satisfies_the_lint_group_and_what_mypy_reads() -> None:
     """A change to the lint or test group, the runtime dependencies or
-    lint.in without ``scripts/lock.sh`` fails here."""
-    locked, _ = _locked(LOCKS / "lint.txt")
-    assert _satisfied(_required(_lint_roots(), LINT_ENV), locked) == []
+    lint.in without ``scripts/lock.sh`` fails here, and so does a locked
+    package that pip would skip on CI's Python."""
+    required = _required(_lint_roots(), LINT_ENV)
+    locked, _ = _locked(LOCKS / "lint.txt", LINT_ENV)
+    assert _satisfied(required, locked) == []
+    # The lock does not say which extras it was made with, so this test could
+    # not tell whether an extra's packages are there.
+    assert [str(r) for r in required if r.extras] == []
+
+
+def test_the_lint_lock_is_made_with_the_build_backend_pyproject_names() -> None:
+    """uv does not read build-system.requires: lint.in repeats it, so raising
+    the backend's floor there makes ``scripts/lock.sh`` move the pin."""
+    backend = _pyproject()["build-system"]["requires"]
+    assert set(backend) <= set(_input("lint.in"))
 
 
 def test_the_lint_lock_holds_nothing_the_lint_job_does_not_need() -> None:
@@ -188,9 +237,7 @@ def test_the_lint_job_installs_its_tools_from_the_lint_lock() -> None:
     installs = _lint_job_installs()
     assert any("--require-hashes -r .github/locks/lint.txt" in i for i in installs)
     for install in installs:
-        assert "--require-hashes -r .github/" in install or (
-            "--no-deps" in install and "--no-build-isolation" in install
-        ), install
+        assert _hash_checked(install), install
 
 
 def test_the_build_lock_has_the_tools_and_a_backend_pyproject_accepts() -> None:
@@ -226,15 +273,13 @@ def test_every_pip_install_that_builds_what_we_publish_is_hash_checked(
     # The smoke test installs the built wheel with a ranged Django, as a user
     # does, and the test job installs the test group ranged.
     lines = [
-        m[0]
-        for m in PIP_INSTALL.finditer(text)
-        if ".whl" not in m[0] and not any(r in m[0] for r in ranged)
+        line
+        for line in _installs(text)
+        if ".whl" not in line and not any(r in line for r in ranged)
     ]
     assert lines
     for line in lines:
-        assert "--require-hashes -r .github/" in line or (
-            "--no-deps" in line and "--no-build-isolation" in line
-        ), line
+        assert _hash_checked(line), line
 
 
 @pytest.mark.parametrize(

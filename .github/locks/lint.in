@@ -2,7 +2,8 @@
 # Django plugin of mypy loads tests.settings with it.
 Django~=5.2.0
 # The build backend that installs the project into the lint environment as
-# an editable install (--no-build-isolation), and editables, which hatchling
-# asks for when it builds one, locked with the lint packages.
-hatchling
+# an editable install (--no-build-isolation), as build-system.requires in
+# pyproject.toml names it (uv does not read that table), and editables, which
+# hatchling asks for when it builds one.
+hatchling>=1.27
 editables
