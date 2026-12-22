@@ -13,6 +13,7 @@ from django.conf import settings
 from django.test import override_settings
 
 import neolith
+from tests import loopback
 from tests.conformance import Live, serving
 from tests.conformance.contract.conftest import OverBoth
 from tests.declaration_contracts import Level, Sku
@@ -20,6 +21,7 @@ from tests.declaration_contracts import Level, Sku
 
 @pytest.fixture
 def live() -> Iterator[Live]:
+    loopback.require_ipv6()
     with (
         override_settings(ALLOWED_HOSTS=[*settings.ALLOWED_HOSTS, "[::1]"]),
         serving("::1", ipv6=True) as live,
