@@ -21,7 +21,10 @@ import re
 import secrets
 import shlex
 import shutil
+import socket
+import threading
 from collections.abc import Mapping
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -208,6 +211,103 @@ def test_one_app_code_attached_and_detached(tmp_path: Path) -> None:
         assert secret not in " ".join(arguments)
     # The key is in no output.
     assert secret not in runs.printed(*hosts)
+
+
+def test_a_call_that_times_out_answers_504(tmp_path: Path) -> None:
+    """The host has the shortest request deadline there is, which as a rule has
+    passed before the call is sent. A call that is sent all the same reaches a
+    listener that never answers, so ``timeout`` is the only outcome."""
+    project = tmp_path / "examples"
+    shutil.copytree(
+        EXAMPLES, project, ignore=shutil.ignore_patterns("__pycache__", ".data")
+    )
+    (project / "hosts" / "hurried.py").write_text(
+        "from hosts.lending_alone import *\n"
+        'NEOLITH = {**NEOLITH, "REQUEST_DEADLINE": 0.001}\n',
+        encoding="utf-8",
+    )
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        env = {
+            KEY_VARIABLE: secrets.token_urlsafe(32),
+            "EXAMPLE_CATALOG_URL": f"http://127.0.0.1:{silent.getsockname()[1]}",
+        }
+        lending = serving.Host(
+            ("lending",), settings="hosts.hurried", cwd=project, env=env
+        )
+        try:
+            lending.serving()
+            for method, path in (("GET", "titles"), ("POST", "holds")):
+                status, body = lending.request(method, f"/{path}/{ISBN}")
+                assert (status, json.loads(body)) == (504, {"kind": "timeout"})
+            lending.stop()
+        finally:
+            lending.close()
+
+
+# Each standard kind, and one catalog.v1 does not name: the status spec 03 gives
+# it (Errors; 422 for a kind that is not standard), which the stand-in below
+# sends, and the status lending answers.
+STATUSES = {
+    "not_found": (404, 404),
+    "conflict": (409, 409),
+    "timeout": (504, 504),
+    "unavailable": (503, 503),
+    "internal": (500, 500),
+    "invalid_argument": (400, 502),
+    "unauthenticated": (401, 502),
+    "permission_denied": (403, 502),
+    "on_loan": (422, 502),
+}
+
+
+class RefusingCatalog(BaseHTTPRequestHandler):
+    """A stand-in for catalog's host that ends each call with the kind the
+    request gives as its ISBN."""
+
+    def do_POST(self) -> None:
+        size = int(self.headers["Content-Length"])
+        kind = json.loads(self.rfile.read(size))["isbn"]
+        body = json.dumps({"kind": kind, "message": "refused"}).encode()
+        self.send_response(STATUSES[kind][0])
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        """Print nothing."""
+
+
+def test_the_status_lending_answers_for_each_kind(tmp_path: Path) -> None:
+    project = tmp_path / "examples"
+    shutil.copytree(
+        EXAMPLES, project, ignore=shutil.ignore_patterns("__pycache__", ".data")
+    )
+    answered: dict[tuple[str, str], tuple[int, object]] = {}
+    with ThreadingHTTPServer(("127.0.0.1", 0), RefusingCatalog) as catalog:
+        threading.Thread(target=catalog.serve_forever, daemon=True).start()
+        env = {
+            KEY_VARIABLE: secrets.token_urlsafe(32),
+            "EXAMPLE_CATALOG_URL": f"http://127.0.0.1:{catalog.server_port}",
+        }
+        lending = serving.Host(
+            ("lending",), settings="hosts.lending_alone", cwd=project, env=env
+        )
+        try:
+            lending.serving()
+            for method, path in (("GET", "titles"), ("POST", "holds")):
+                for kind in STATUSES:
+                    status, body = lending.request(method, f"/{path}/{kind}")
+                    answered[path, kind] = (status, json.loads(body))
+            lending.stop()
+        finally:
+            lending.close()
+            catalog.shutdown()
+    assert answered == {
+        (path, kind): (status, {"kind": kind})
+        for path in ("titles", "holds")
+        for kind, (_, status) in STATUSES.items()
+    }
 
 
 PRIDE = "9780141439518"  # two copies: the title the moves of the guide hold
