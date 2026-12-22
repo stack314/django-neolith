@@ -14,8 +14,11 @@ from __future__ import annotations
 import hashlib
 import inspect
 import io
+import json
 import logging
 import socketserver
+import subprocess
+import sys
 import types
 from collections.abc import Callable, Iterator
 from typing import Any, NamedTuple
@@ -27,7 +30,6 @@ from django.apps import AppConfig
 from django.apps.registry import Apps
 from django.conf import LazySettings
 from django.contrib.contenttypes.fields import GenericForeignKey
-from django.contrib.contenttypes.models import ContentType
 from django.core.handlers import wsgi
 from django.core.servers import basehttp
 from django.db import models
@@ -168,59 +170,71 @@ def test_as_view_code() -> None:
     assert vars(view).get("view_class") is Page, told
 
 
-class Site(NamedTuple):
-    """An admin site with one model registered, and that model's admin."""
+# What an admin site with one model registered holds, printed as JSON.
+_ADMIN = """
+import json
 
-    site: Any
-    admin: Any
+import django
+from django.conf import settings
+
+settings.configure(INSTALLED_APPS=["django.contrib.contenttypes"])
+django.setup()
+
+from django.contrib.admin import sites
+from django.contrib.contenttypes.models import ContentType
+
+site = sites.AdminSite(name="private-names")
+site.register(ContentType)
+admin = site.get_model_admin(ContentType)
+view = admin.get_urls()[0].callback
+registry = vars(site).get("_registry")
+found = {
+    "wrapper": [view.__globals__["__name__"], view.__code__.co_qualname],
+    "model_admin": vars(view).get("model_admin") is admin,
+    "all_sites": site in getattr(sites, "all_sites", ()),
+    "_registry": type(registry) is dict and registry == {ContentType: admin},
+}
+print(json.dumps(found))
+"""
 
 
-@pytest.fixture
-def site() -> Iterator[Site]:
-    # Imported here: a check of neolith's asks whether the admin was imported.
-    from django.contrib import admin
+@pytest.fixture(scope="module")
+def admin() -> dict[str, Any]:
+    # In a process of its own: a test of the admin check needs this one never
+    # to have imported the admin.
+    ran = subprocess.run(  # noqa: S603
+        [sys.executable, "-W", "error", "-c", _ADMIN],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert ran.returncode == 0, ran.stderr
+    found: dict[str, Any] = json.loads(ran.stdout)
+    return found
 
-    held = admin.AdminSite(name="private-names")
-    held.register(ContentType)
-    try:
-        yield Site(held, held.get_model_admin(ContentType))
-    finally:
-        # Django holds every site until it is collected, and neolith's checks
-        # read them all.
-        getattr(admin.sites, "all_sites", set()).discard(held)
 
-
-def test_admin_view_wrapper(site: Site) -> None:
-    view = site.admin.get_urls()[0].callback
+def test_admin_view_wrapper(admin: dict[str, Any]) -> None:
     told = _gone(
         ".".join(_serving._ADMIN_VIEW),
         "_serving.py",
         "ModelAdmin.get_urls in django/contrib/admin/options.py",
     )
-    found = view.__globals__["__name__"], view.__code__.co_qualname
-    assert found == _serving._ADMIN_VIEW, told
-    assert vars(view).get("model_admin") is site.admin, told
+    assert admin["wrapper"] == list(_serving._ADMIN_VIEW), told
+    assert admin["model_admin"], told
 
 
-def test_admin_all_sites(site: Site) -> None:
-    from django.contrib.admin import sites
-
-    assert site.site in getattr(sites, "all_sites", ()), _gone(
-        "django.contrib.admin.sites.all_sites",
-        "_checks.py and _check_views.py",
-        "django/contrib/admin/sites.py",
+@pytest.mark.parametrize(
+    ("key", "name"),
+    [
+        ("all_sites", "django.contrib.admin.sites.all_sites"),
+        ("_registry", "AdminSite._registry"),
+    ],
+)
+def test_admin_site(admin: dict[str, Any], key: str, name: str) -> None:
+    assert admin[key], _gone(
+        name, "_checks.py and _check_views.py", "django/contrib/admin/sites.py"
     )
-
-
-def test_admin_site_registry(site: Site) -> None:
-    registry = vars(site.site).get("_registry")
-    told = _gone(
-        "AdminSite._registry",
-        "_checks.py and _check_views.py",
-        "django/contrib/admin/sites.py",
-    )
-    assert type(registry) is dict, told
-    assert registry == {ContentType: site.admin}, told
 
 
 # Models
