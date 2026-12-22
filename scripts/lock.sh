@@ -27,6 +27,11 @@ compile() {
 # build backend the project installs with, on Python 3.13 or newer (Sphinx 9.2 needs it).
 compile .github/locks/docs.txt pyproject.toml .github/locks/docs.in --group docs \
     -c .github/locks/docs-constraints.in --python-version 3.13
+# The lint job: ruff, mypy and the stubs, and everything mypy reads (the
+# runtime dependencies, the test group and Django 5.2), on the Python mypy
+# checks for (python_version in pyproject.toml).
+compile .github/locks/lint.txt pyproject.toml .github/locks/lint.in \
+    --group lint --group test --python-version 3.12
 # The build tools, on the oldest Python CI and the release use.
 compile .github/locks/build-tools.txt .github/locks/build-tools.in \
     --python-version 3.12

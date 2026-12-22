@@ -544,7 +544,9 @@ def _after_fork() -> None:
         pool._reset()
 
 
-os.register_at_fork(after_in_child=_after_fork)
+# Only where os.fork exists (not on Windows): elsewhere no child inherits a pool.
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork)
 
 
 def _stop(kind: str, message: str, phase: Phase, cause: str) -> _Stop:
