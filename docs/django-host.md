@@ -1,6 +1,6 @@
 # Django host notes
 
-These notes are django-neolith's implementation documentation, not part of any decision. They record how the host meets the request-root rules of [ADR 0017](adr/0017-call-context-explicit-at-the-action-ambient-for-propagation.md) Decision 4 on Django 5.2, and how it serves and makes calls over HTTP under [ADR 0011](adr/0011-the-host-serves-contract-endpoints-itself.md), [ADR 0014](adr/0014-pluggable-connector-transports.md), [ADR 0027](adr/0027-a-caller-backend-names-the-calling-app-over-http.md) and [ADR 0028](adr/0028-the-http-transport-uses-the-standard-library-only.md), with the edge cases found in review. Where these notes and a record differ, the record governs.
+These notes are django-neolith's implementation documentation, not part of any decision. They record how the host meets the request-root rules of [ADR 0017](adr/0017-call-context-explicit-at-the-action-ambient-for-propagation.md) Decision 4 on Django 5.2, and how it serves and makes calls over HTTP under [ADR 0011](adr/0011-the-host-serves-contract-endpoints-itself.md), [ADR 0014](adr/0014-pluggable-connector-transports.md), [ADR 0027](adr/0027-a-caller-backend-names-the-calling-app-over-http.md) and [ADR 0028](adr/0028-the-http-transport-uses-the-standard-library-only.md), with the edge cases found in review. Where these notes and a record differ, the record governs. [Limits](site/limits.md) lists what the host does not do, one line per limit.
 
 ## Request roots
 
