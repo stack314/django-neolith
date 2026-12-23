@@ -44,7 +44,14 @@ from django.core import checks
 from django.db.backends.utils import strip_quotes
 from django.utils.module_loading import import_string
 
-from neolith import _caller, _databases, _http_transport, _naming, _principal
+from neolith import (
+    _caller,
+    _databases,
+    _http,
+    _http_transport,
+    _naming,
+    _principal,
+)
 from neolith._contracts import _IDENTITY
 from neolith._declaration import Declaration, declaration_of
 from neolith._serving import admin_code
@@ -82,6 +89,7 @@ __all__ = [
     "remote_problems",
     "remote_urls",
     "remote_warnings",
+    "reply_limit",
     "request_deadline",
     "routed",
     "routing_problems",
@@ -107,14 +115,19 @@ DEFAULT_REQUEST_DEADLINE: Final = 30.0
 _SHORTEST: Final = 0.001
 _LONGEST: Final = 9999999.999
 _DEADLINE: Final = 'NEOLITH["REQUEST_DEADLINE"]'
+# The most bytes NEOLITH["REMOTE_REPLY_MAX_SIZE"] admits: the longest length
+# the HTTP client reads, 18 digits (ADR 0039 Decision 6).
+_LARGEST_REPLY: Final = 999999999999999999
 # The key table of NEOLITH (ADR 0022 Decision 3, ADR 0023 for the principal
 # backends, ADR 0027 for the caller backends and signing keys, ADR 0014 for
-# the remote providers, and ADR 0031 for the routing policies).
+# the remote providers, ADR 0031 for the routing policies, and ADR 0039 for
+# the limit on a remote provider's response).
 KEYS: Final = (
     "CALLER_BACKENDS",
     "DATABASES",
     "PRINCIPAL_BACKENDS",
     "REMOTE_PROVIDERS",
+    _http_transport.REPLY_KEY,
     "REQUEST_DEADLINE",
     "ROUTING_POLICIES",
     "SIGNING_SECRETS",
@@ -233,6 +246,24 @@ def _deadline_problems(value: object) -> list[str]:
     return []
 
 
+def _reply_problems(value: object) -> list[str]:
+    """``NEOLITH["REMOTE_REPLY_MAX_SIZE"]``: ``None``, or an exact ``int`` from
+    1 to ``_LARGEST_REPLY`` (ADR 0039 Decision 6). No message shows the
+    value: ``str`` of an ``int`` of more than 4300 digits raises.
+    """
+    if value is None:
+        return []
+    setting = _http_transport.REPLY_SETTING
+    if type(value) is not int:
+        return [
+            f"{setting}: expected a number of bytes as an int, or None, got "
+            f"{_type(value)}"
+        ]
+    if not 1 <= value <= _LARGEST_REPLY:
+        return [f"{setting}: is outside 1 to {_LARGEST_REPLY} bytes"]
+    return []
+
+
 def neolith_problems(
     value: object = _MISSING,
     hosted: Sequence[Declaration] = (),
@@ -262,6 +293,8 @@ def neolith_problems(
             )
         elif key == "REQUEST_DEADLINE":
             problems.extend(_deadline_problems(item))
+        elif key == _http_transport.REPLY_KEY:
+            problems.extend(_reply_problems(item))
         elif key == "DATABASES":
             problems.extend(_databases.databases_problems(item, with_database(hosted)))
         elif key == "UNDECLARED_APPS":
@@ -782,6 +815,17 @@ def request_deadline(value: dict[str, Any]) -> float | None:
         if key == "REQUEST_DEADLINE":
             return None if item is None else float(item)
     return DEFAULT_REQUEST_DEADLINE
+
+
+def reply_limit(value: dict[str, Any]) -> int | None:
+    """The most bytes of a remote provider's response body this host reads, of
+    a ``NEOLITH`` that passed ``neolith_problems``: 4194304 when the key is
+    absent, ``None`` for no limit (ADR 0039 Decision 1).
+    """
+    for key, item in value.items():
+        if key == _http_transport.REPLY_KEY:
+            return None if item is None else int(item)
+    return _http.BODY_LIMIT
 
 
 def _hosting() -> bool:

@@ -37,7 +37,7 @@ from neolith._endpoint import Endpoints, Route
 from neolith._forms import _Form
 from neolith._frozen import once
 from neolith._host import Connector, Host
-from neolith._http import Origin, Response
+from neolith._http import Origin, Oversized, Response
 from neolith._principal import Built
 from neolith._server import _Request
 from neolith.callers import CallerBackend
@@ -110,6 +110,11 @@ _CASES: dict[type, Case] = {
         ((500, b"evil"), {}),
         state=[500, b"evil"],
     ),
+    Oversized: Case(
+        lambda: Oversized(200, 4194304, None),
+        ((500, 1, 2), {}),
+        state=[500, 1, 2],
+    ),
     Action: Case(
         lambda: Action("ask", True, Ask, Told),
         (("tell", False, Told, None), {}),
@@ -137,6 +142,7 @@ _CASES: dict[type, Case] = {
                 {},
                 {},
                 None,
+                1,
                 frozenset({"w"}),
                 (_EVIL,),
                 ("x",),
@@ -150,6 +156,7 @@ _CASES: dict[type, Case] = {
             {},
             {},
             None,
+            1,
             frozenset({"w"}),
             (_EVIL,),
             ("x",),
