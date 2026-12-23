@@ -25,7 +25,13 @@ def _timestamps(draw: st.DrawFn) -> str:
     instant = draw(_INSTANTS)
     minutes = draw(_OFFSETS)
     local = instant.astimezone(timezone(timedelta(minutes=minutes)))
-    text = local.isoformat()
+    text = local.replace(microsecond=0).isoformat()
+    # isoformat() writes six digits of a fraction or none; the pattern admits
+    # any count between.
+    digits = draw(st.integers(0, 6))
+    if digits:
+        fraction = draw(st.integers(0, 10**digits - 1))
+        text = f"{text[:19]}.{fraction:0{digits}}{text[19:]}"
     if text.endswith("+00:00"):
         # The pattern admits all three spellings of a zero offset.
         text = text[:-6] + draw(st.sampled_from(("Z", "+00:00", "-00:00")))
@@ -275,6 +281,8 @@ def _integers(schema: Mapping[str, Any]) -> st.SearchStrategy[int]:
         "multipleOf",
     )
     # The form's own range is always stated (CON-34).
+    if not {"minimum", "maximum"} <= set(schema):
+        raise _unknown(schema)
     least, most = math.ceil(schema["minimum"]), math.floor(schema["maximum"])
     if "exclusiveMinimum" in schema:
         least = max(least, math.floor(schema["exclusiveMinimum"]) + 1)
@@ -289,6 +297,8 @@ def _integers(schema: Mapping[str, Any]) -> st.SearchStrategy[int]:
 def _numbers(schema: Mapping[str, Any]) -> st.SearchStrategy[float]:
     _only(schema, "type", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum")
     # The form's own range is always stated (CON-34).
+    if not {"minimum", "maximum"} <= set(schema):
+        raise _unknown(schema)
     least, most = float(schema["minimum"]), float(schema["maximum"])
     if "exclusiveMinimum" in schema:
         least = max(least, math.nextafter(schema["exclusiveMinimum"], math.inf))

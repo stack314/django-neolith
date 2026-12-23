@@ -8,6 +8,7 @@ it refuses a description it does not read.
 
 import json
 import math
+import re
 from collections.abc import Callable
 from datetime import date
 from decimal import Decimal
@@ -197,6 +198,11 @@ _REACHED: dict[str, tuple[object, list[Callable[[Any], bool]]]] = {
             lambda v: v[-6] == "-",
             lambda v: "." in v,
             lambda v: "." not in v,
+            # A fraction of each length, one digit to six.
+            *(
+                lambda v, n=n: re.search(rf"\.[0-9]{{{n}}}(?![0-9])", v) is not None
+                for n in range(1, 7)
+            ),
         ],
     ),
 }
@@ -248,6 +254,8 @@ _PART = {"type": "number", "minimum": -DOUBLE_MAX, "maximum": DOUBLE_MAX}
         {"const": 1},
         {"oneOf": [_BOOLEAN]},
         {**_BOOLEAN, "title": "Flag"},
+        {"type": "integer"},
+        {"type": "number"},
         {**_WHOLE, "format": "int64"},
         {**_WHOLE, "multipleOf": 0.5},
         {**_PART, "multipleOf": 2},
