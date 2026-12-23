@@ -11,8 +11,17 @@ from neolith import ContractError, connect
 
 _CATALOG = connect("catalog.v1")
 
-# The status of a contract error: the standard kinds a caller can meet here.
-_STATUS = {"not_found": 404, "conflict": 409, "unavailable": 503}
+# The status of each kind of contract error the browser is told as it is. Any
+# other answers 502: a kind lending does not know, or a call catalog refused
+# because of lending, such as one signed with a key it does not accept, where a
+# 401 or 403 would tell the browser that its own credentials failed.
+_STATUS = {
+    "not_found": 404,
+    "conflict": 409,
+    "internal": 500,
+    "unavailable": 503,
+    "timeout": 504,
+}
 
 
 def _failed(error: ContractError) -> JsonResponse:

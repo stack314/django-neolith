@@ -13,6 +13,7 @@ import pickle
 import select
 import socket
 import ssl
+import subprocess
 import sys
 import threading
 from collections.abc import Callable, Iterator, Sequence
@@ -26,6 +27,7 @@ from neolith import _http
 from neolith._connector import _LATE, _NOT_SENT
 from neolith._context import now
 from neolith._http import ClientError, Origin, Pool, Pools, Response, exchange
+from tests import loopback
 from tests.http_peer import (
     BODY,
     FIELDS,
@@ -1051,10 +1053,8 @@ def test_localhost_is_resolved_and_reached(
 def test_ipv6_loopback_is_reached(
     server: Callable[[str], tuple[socket.socket, list[bytes]]],
 ) -> None:
-    try:
-        listener, _ = server("::1")
-    except OSError:
-        pytest.skip("this machine has no IPv6 loopback")
+    loopback.require_ipv6()
+    listener, _ = server("::1")
     pool = Pool(Origin.parse(f"http://[::1]:{listener.getsockname()[1]}"))
     assert call(pool) == Response(200, b"{}")
 
@@ -1245,6 +1245,33 @@ def test_a_forked_child_resolves_on_its_own_while_the_parents_resolution_is_in_f
     pool.close()
     assert os.waitstatus_to_exitcode(code) == 0
     assert len(seen) == 2
+
+
+# The standard library, Django and Pydantic need the hook on Linux, so they
+# load first: the import that fails without it must be the package's own.
+_WITHOUT_REGISTER_AT_FORK = """
+import asyncio, os, random, ssl, threading
+import django.db, pydantic
+
+del os.register_at_fork
+
+import neolith
+from neolith import _http
+
+print(_http.__name__)
+"""
+
+
+def test_the_package_imports_where_the_platform_has_no_fork_hook() -> None:
+    # Without os.fork no child inherits a pool, so there is nothing to reset.
+    ran = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", _WITHOUT_REGISTER_AT_FORK],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={"PYTHONPATH": os.pathsep.join(sys.path)},
+    )
+    assert (ran.stdout.strip(), ran.stderr[-600:]) == ("neolith._http", "")
 
 
 # No frame of the client reaches an error report
