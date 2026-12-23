@@ -141,7 +141,7 @@ class DjangoUserBackend(PrincipalBackend):
             middleware order.
     """
 
-    request_inputs = ("authorization", "cookie")
+    request_inputs: tuple[str, ...] = ("authorization", "cookie")
 
     def __init__(self, **options: object) -> None:
         """Check the options and the project, and keep the issuer."""

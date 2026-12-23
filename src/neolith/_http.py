@@ -275,9 +275,9 @@ class _Connection:
     __slots__ = ("buffer", "scratch", "sock")
 
     def __init__(self, sock: socket.socket) -> None:
-        self.sock = sock
-        self.buffer = bytearray()
-        self.scratch = bytearray(_CHUNK)
+        self.sock: socket.socket = sock
+        self.buffer: bytearray = bytearray()
+        self.scratch: bytearray = bytearray(_CHUNK)
 
     def close(self) -> None:
         """Close the socket; closing never fails the call."""

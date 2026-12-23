@@ -105,6 +105,48 @@ def test_each_group_page_documents_its_names_by_their_public_path() -> None:
     )
 
 
+def test_the_server_modules_are_described_without_being_imported() -> None:
+    """Importing either builds a host (ADR 0041 Decision 2), so the page holds
+    what their source says."""
+    modules = [f"neolith.{name}" for name in docs.SERVER_MODULES]
+    assert modules == ["neolith.wsgi", "neolith.asgi"]
+    page, problems = docs.serving_page(neolith)
+    assert problems == []
+    assert docs.api_pages(neolith)[0]["reference/api/serving.md"] == page
+    assert not set(modules) & set(sys.modules)
+    records = citations.Records(ROOT)
+    assert [c for c in citations.find(page) if records.problem(c) is not None] == []
+    for module, handler in zip(modules, ("WSGIHandler", "ASGIHandler"), strict=True):
+        entry = page.split(f".. py:module:: {module}\n", 1)[1].split("```", 1)[0]
+        source = (ROOT / "src" / f"{module.replace('.', '/')}.py").read_text("utf-8")
+        assert f"\n{ast.get_docstring(ast.parse(source))}\n" in entry
+        described = entry.split(".. py:data:: application\n", 1)[1]
+        assert f"``{handler}``" in described
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "application = 1\n",
+        '"A docstring."\napplication = 1\n',
+        "#: A comment.\napplication = 1\n",
+    ],
+    ids=["neither", "no comment", "no docstring"],
+)
+def test_a_server_module_that_says_nothing_is_a_problem(
+    tmp_path: Path, source: str
+) -> None:
+    package = types.ModuleType("neolith")
+    package.__file__ = str(tmp_path / "__init__.py")
+    (tmp_path / "wsgi.py").write_text(source, encoding="utf-8")
+    page, problems = docs.serving_page(package)
+    assert "py:module" not in page
+    assert [said.split("(")[0] for said in problems] == [
+        "neolith.wsgi: cannot be documented: ValueError",
+        "neolith.asgi: cannot be documented: FileNotFoundError",
+    ]
+
+
 def test_the_requirement_index_lists_every_requirement_with_its_anchor() -> None:
     records = citations.Records(ROOT)
     page, problems = docs.requirements_page(ROOT / "spec", docs.mirror_table(ROOT))
@@ -796,6 +838,7 @@ def test_staging_writes_every_mirrored_and_generated_page(tmp_path: Path) -> Non
         assert (source / staged).is_file(), staged
     for slug in docs.API_GROUPS:
         assert (source / "reference" / "api" / f"{slug}.md").is_file()
+    assert (source / "reference" / "api" / "serving.md").is_file()
     assert (source / "reference" / "requirements.md").is_file()
     assert (source / "index.md").is_file()
     assert not (source / "conf.py").exists()
@@ -1756,7 +1799,9 @@ def _published(tmp_path: Path) -> Path:
             target = site / version / rel / "index.html"
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text("<p>page</p>", encoding="utf-8")
-    for name, text in docs.root_files(ROOT, RELEASES).items():
+    files = docs.root_files(ROOT, RELEASES)
+    files["sitemap.xml"] = docs.sitemap_file(RELEASE, site / "0.1")
+    for name, text in files.items():
         (site / name).write_text(text, encoding="utf-8")
     return site
 
@@ -1772,6 +1817,7 @@ def test_the_published_site_has_every_root_file_and_no_problem(
             "404.html",
             "_redirects",
             "llms.txt",
+            "sitemap.xml",
             "versions.json",
         ]
     )
@@ -1964,6 +2010,8 @@ def test_the_old_urls_are_those_of_the_documents_latest_serves(
     newest = sorted((latest / "docs" / "adr").glob("[0-9]*.md"))[-1]
     newest.unlink()
     shutil.rmtree(site / "0.1" / "adr" / newest.stem)
+    sitemap = docs.sitemap_file(RELEASE, site / "0.1")
+    (site / "sitemap.xml").write_text(sitemap, encoding="utf-8")
     old = f"/neolith/decisions/{newest.stem}/"
     assert old in docs.old_urls(ROOT)
     assert old not in docs.old_urls(latest)
@@ -2048,8 +2096,177 @@ def test_a_link_in_llms_txt_to_no_page_is_a_problem(tmp_path: Path) -> None:
     site = _published(tmp_path)
     shutil.rmtree(site / "0.1" / "concepts")
     assert docs.root_problems(ROOT, site) == [
-        f"llms.txt: links to {docs.SITE_URL}0.1/concepts/, no page"
+        f"llms.txt: links to {docs.SITE_URL}0.1/concepts/, no page",
+        f"sitemap.xml: lists {docs.SITE_URL}0.1/concepts/, no page",
     ]
+
+
+def _sitemap(*paths: str) -> str:
+    """The sitemap that lists ``paths`` of release 0.1, written out in full."""
+    urls = "".join(
+        f"<url><loc>https://docs.stack314.com/neolith/0.1/{path}</loc></url>\n"
+        for path in paths
+    )
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+        f"{urls}</urlset>\n"
+    )
+
+
+def test_the_sitemap_lists_the_pages_of_the_newest_release_to_index(
+    tmp_path: Path,
+) -> None:
+    # Not the search page, a noindex page or a file that is no page; each
+    # path is encoded as a URL, and the list is sorted by it.
+    html = _site(
+        tmp_path,
+        {
+            "index.html": _page(head=""),
+            "spec/index.html": _page(head=""),
+            "adr/0001-a/index.html": _page(head=""),
+            "a & b/caf\u00e9/index.html": _page(head=""),
+            "how/search/index.html": _page(head=""),
+            "search/index.html": _page("", head="", h1=""),
+            "draft/index.html": _page(head=_ROBOTS),
+            "old/index.html": _page(
+                head='<META NAME="Robots" CONTENT="NOINDEX, follow">'
+            ),
+            "spec/conformance/reference.v1.openapi.json": "{}",
+            "spec/notes.html": _page(head=""),
+            "spec/conformance/index.html/case.json": "{}",
+        },
+    )
+    assert docs.sitemap_file(RELEASE, html) == _sitemap(
+        "", "a%20%26%20b/caf%C3%A9/", "adr/0001-a/", "how/search/", "spec/"
+    )
+    # Without a site its pages are unknown, but for the home page; a release
+    # that failed to build has none.
+    assert docs.sitemap_file(RELEASE) == _sitemap("")
+    assert docs.sitemap_file(RELEASE, tmp_path / "no-site") == _sitemap()
+
+
+def test_a_sitemap_of_encoded_paths_leads_to_its_pages(tmp_path: Path) -> None:
+    site = _published(tmp_path)
+    page = site / "0.1" / "a & b" / "caf\u00e9" / "index.html"
+    page.parent.mkdir(parents=True)
+    page.write_text("<p>page</p>", encoding="utf-8")
+    url = f"{docs.SITE_URL}0.1/a%20%26%20b/caf%C3%A9/"
+    assert docs.root_problems(ROOT, site) == [f"sitemap.xml: leaves out {url}"]
+    sitemap = docs.sitemap_file(RELEASE, site / "0.1")
+    (site / "sitemap.xml").write_text(sitemap, encoding="utf-8")
+    assert docs.root_problems(ROOT, site) == []
+
+
+_CONCEPTS = f"<url><loc>{docs.SITE_URL}0.1/concepts/</loc></url>\n"
+_LISTS = f"sitemap.xml: lists {docs.SITE_URL}"
+_NOT_TO_INDEX = ", not a page of the newest release to index"
+
+
+@pytest.mark.parametrize(
+    ("new", "problem"),
+    [
+        pytest.param(
+            "", f"sitemap.xml: leaves out {docs.SITE_URL}0.1/concepts/", id="left-out"
+        ),
+        pytest.param(
+            _CONCEPTS + _CONCEPTS.replace("concepts", "gone"),
+            f"{_LISTS}0.1/gone/, no page",
+            id="no-page",
+        ),
+        pytest.param(
+            _CONCEPTS + _CONCEPTS.replace("https", "http"),
+            "sitemap.xml: lists http://docs.stack314.com/neolith/0.1/concepts/,"
+            " no page",
+            id="elsewhere",
+        ),
+        pytest.param(
+            _CONCEPTS + "<url><loc>0.1/spec/</loc></url>",
+            "sitemap.xml: lists 0.1/spec/, no page",
+            id="relative",
+        ),
+        pytest.param(
+            _CONCEPTS + "<url><loc/></url>", "sitemap.xml: lists , no page", id="empty"
+        ),
+        pytest.param(
+            _CONCEPTS + _CONCEPTS.replace("0.1", "latest"),
+            f"{_LISTS}latest/concepts/, no page",
+            id="latest",
+        ),
+        pytest.param(
+            _CONCEPTS + _CONCEPTS.replace("0.1", "dev"),
+            f"{_LISTS}dev/concepts/{_NOT_TO_INDEX}",
+            id="dev",
+        ),
+        pytest.param(
+            _CONCEPTS + _CONCEPTS.replace("0.1", "0.0"),
+            f"{_LISTS}0.0/concepts/{_NOT_TO_INDEX}",
+            id="older",
+        ),
+        pytest.param(
+            _CONCEPTS + _CONCEPTS.replace("0.1/concepts/", "llms.txt"),
+            f"{_LISTS}llms.txt{_NOT_TO_INDEX}",
+            id="a-file",
+        ),
+        pytest.param(
+            _CONCEPTS + _CONCEPTS.replace("concepts", "search"),
+            f"{_LISTS}0.1/search/{_NOT_TO_INDEX}",
+            id="search",
+        ),
+        pytest.param(
+            _CONCEPTS + _CONCEPTS.replace("concepts", "draft"),
+            f"{_LISTS}0.1/draft/{_NOT_TO_INDEX}",
+            id="noindex",
+        ),
+        pytest.param("<url>", "sitemap.xml: cannot be read: ", id="not-xml"),
+    ],
+)
+def test_a_sitemap_that_is_not_the_pages_to_index_is_a_problem(
+    tmp_path: Path, new: str, problem: str
+) -> None:
+    site = _published(tmp_path)
+    for name, head in (("search", ""), ("draft", _ROBOTS)):
+        (site / "0.1" / name).mkdir()
+        (site / "0.1" / name / "index.html").write_text(_page(head=head), "utf-8")
+    assert docs.root_problems(ROOT, site) == []
+    path = site / "sitemap.xml"
+    text = path.read_text(encoding="utf-8")
+    assert text.count(_CONCEPTS) == 1
+    path.write_text(text.replace(_CONCEPTS, new), encoding="utf-8")
+    (said,) = docs.root_problems(ROOT, site)
+    assert said.startswith(problem)
+
+
+@pytest.mark.parametrize(
+    "text", [_sitemap(), _sitemap("").replace("sitemap/0.9", "sitemap/0.8")]
+)
+def test_a_sitemap_with_no_page_is_a_problem(tmp_path: Path, text: str) -> None:
+    site = _published(tmp_path)
+    (site / "sitemap.xml").write_text(text, encoding="utf-8")
+    assert docs.root_problems(ROOT, site) == ["sitemap.xml: lists no page"]
+
+
+def test_the_sitemap_is_compared_with_the_release_versions_json_prefers(
+    tmp_path: Path,
+) -> None:
+    # Not with what latest leads to: a wrong rule there is no fault of the
+    # sitemap, and must not hide one.
+    site = _published(tmp_path)
+    redirects = site / "_redirects"
+    text = redirects.read_text(encoding="utf-8")
+    for target in ("https://example.com/", "/neolith/0.0/"):
+        wrong = text.replace("/latest/ /neolith/0.1/ 302", f"/latest/ {target} 302")
+        assert wrong != text
+        redirects.write_text(wrong, encoding="utf-8")
+        assert docs.root_problems(ROOT, site) == []
+    (site / "sitemap.xml").write_text(_sitemap(), encoding="utf-8")
+    assert docs.root_problems(ROOT, site) == ["sitemap.xml: lists no page"]
+    # versions.json must name that release, or nothing would be compared.
+    versions = site / "versions.json"
+    text = versions.read_text(encoding="utf-8")
+    versions.write_text(text.replace("preferred", "other"), encoding="utf-8")
+    (said,) = docs.root_problems(ROOT, site)
+    assert said.startswith("versions.json: cannot be read: ValueError")
 
 
 def test_the_404_page_is_noindex_with_the_footer_and_no_banner(
@@ -2138,7 +2355,11 @@ def test_publishing_builds_a_development_version_whatever_the_version_says(
     assert not (result.path / "0.1" / ".buildinfo").exists()
     assert not (result.path / "dev" / ".buildinfo").exists()
     assert not (result.path / "0.0").exists()
-    for name, text in docs.root_files(ROOT, RELEASES).items():
+    expected = docs.root_files(ROOT, RELEASES)
+    expected["sitemap.xml"] = _sitemap(
+        "", "adr/", "concepts/", "project/", "project/changelog/", "reference/", "spec/"
+    )
+    for name, text in expected.items():
         assert (result.path / name).read_text(encoding="utf-8") == text
     # The problems of the check and of each release's build are kept; the old
     # URLs of pages the fake newest release lacks are problems too, and so is
@@ -2820,6 +3041,12 @@ def test_publish_reports_a_dev_build_with_no_html_once_not_per_llms_page(
     )
     assert "no HTML" in result.problems
     assert not [p for p in result.problems if p.startswith("llms.txt:")]
+    # The newest release has no HTML either: its sitemap lists no page, and
+    # that the release has none is said for versions.json.
+    sitemap = (result.path / "sitemap.xml").read_text(encoding="utf-8")
+    assert sitemap == _sitemap()
+    assert not [p for p in result.problems if p.startswith("sitemap.xml:")]
+    assert "versions.json: /neolith/0.1/, no page" in result.problems
 
 
 def test_a_development_version_is_a_dev_one_or_one_publishing_asks_for(
@@ -3043,5 +3270,18 @@ def test_the_published_site_is_a_checked_development_build_and_a_release(
     assert docs.BANNER not in released
     assert "0.1.0" in released
     assert not (site / "0.1" / ".buildinfo").exists()
-    for name, text in docs.root_files(ROOT, [RELEASE]).items():
+    expected = docs.root_files(ROOT, [RELEASE])
+    home = expected.pop("sitemap.xml")
+    for name, text in expected.items():
         assert (site / name).read_text(encoding="utf-8") == text
+    sitemap = (site / "sitemap.xml").read_text(encoding="utf-8")
+    listed = re.findall(r"<loc>(.*)</loc>", sitemap)
+    assert re.findall(r"<loc>(.*)</loc>", home) == listed[:1]
+    # Every page of the release but the search page, which it serves.
+    assert (site / "0.1" / "search" / "index.html").is_file()
+    served = {
+        docs.SITE_URL + page.parent.relative_to(site).as_posix() + "/"
+        for page in (site / "0.1").rglob("index.html")
+    }
+    assert set(listed) == served - {docs.SITE_URL + "0.1/search/"}
+    assert docs.SITE_URL + "0.1/spec/01-contracts/" in listed
