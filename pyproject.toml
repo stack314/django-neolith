@@ -75,6 +75,11 @@ test = [
     "trustme==1.2.1",
     "grimp==3.19; platform_python_implementation == 'CPython' and python_version < '3.16'",
 ]
+# psycopg: Django's PostgreSQL driver, for the CI job that runs the data-path
+# tests against a server. Test only, and in no other group, so every other job
+# and "--group dev" go without it; 3.3.6 is the first release with wheels for
+# Python 3.15.
+postgres = ["psycopg[binary]>=3.3.6,<4"]
 # sphinx, myst-parser and pydata-sphinx-theme: the documentation site, built
 # by scripts/docs.py (ADR 0024). Sphinx 9.2 needs Python 3.13, so on an older
 # interpreter the group installs none of them; the library's floor stays 3.12.
@@ -161,6 +166,7 @@ pythonpath = ["."]
 markers = [
     "spec(*ids): requirement IDs from spec/ that this test verifies",
     "conformance_case(name): the conformance case, from spec/conformance/cases/, that this test runs",
+    "data_path: reads or writes an app's database; CI runs these against PostgreSQL too (tests/databases.py)",
 ]
 # ADR 0012: deprecations are errors. Django's RemovedInDjango*Warning classes
 # subclass DeprecationWarning or PendingDeprecationWarning, so they are covered.

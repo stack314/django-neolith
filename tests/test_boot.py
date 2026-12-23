@@ -6,17 +6,17 @@ functions. The state of each SQLite alias is judged by
 ``neolith._boot.state_messages`` before any migration is read, here with
 the settings each test gives it. The migrations are read through Django's
 own connections (``schema_messages``), so those tests run in a process of
-their own that hosts the apps of ``tests.boot_apps`` on files, beside
-``contenttypes``, an app with no declaration and with migrations, on a real
-``default``. Boot itself, from a handler's constructor, runs in processes of
-their own too.
+their own that hosts the apps of ``tests.boot_apps`` on SQLite files, or on
+the server ``tests/databases.py`` names, beside ``contenttypes``, an app with
+no declaration and with migrations, on a real ``default``. Boot itself, from
+a handler's constructor, runs in processes of their own too.
 """
 
 import json
 import os
 import sqlite3
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -29,10 +29,11 @@ from django.db.utils import ConnectionHandler
 from django.test import override_settings
 
 from neolith import UsageError, _boot, testing
-from tests import host_apps
+from tests import databases, host_apps
+from tests.databases import record
 from tests.hosting import in_built_host
 
-SQLITE = "django.db.backends.sqlite3"
+SQLITE = databases.SQLITE
 NO_FILE = (
     "the database is in memory, or nothing has created it yet (the migrate step "
     "creates the aliases it migrates)"
@@ -44,35 +45,13 @@ IN_MEMORY = (
     "an in-memory SQLite database is empty on a new thread, or gone once its last "
     "connection closes; a host that serves needs a file or a server"
 )
-# The table Django's migration recorder creates, written without Django, so
-# that a test needs no alias of its own to record a migration.
-RECORDS = (
-    "CREATE TABLE IF NOT EXISTS django_migrations (id INTEGER PRIMARY KEY "
-    "AUTOINCREMENT, app varchar(255) NOT NULL, name varchar(255) NOT NULL, "
-    "applied datetime NOT NULL)"
-)
 
 
-def record(path: Path, rows: list[tuple[str, str]]) -> None:
-    """Record ``rows`` as applied migrations in the SQLite file ``path``."""
-    connection = sqlite3.connect(path)
-    try:
-        connection.execute(RECORDS)
-        connection.executemany(
-            "INSERT INTO django_migrations (app, name, applied) VALUES (?, ?, "
-            "'2026-01-01 00:00:00')",
-            rows,
-        )
-        connection.commit()
-    finally:
-        connection.close()
-
-
-def migrated(path: Path, *labels: str) -> None:
-    """Record every migration of ``labels`` as applied in ``path``, as the
-    migrate step leaves it."""
+def migrated(entry: Mapping[str, Any], *labels: str) -> None:
+    """Record every migration of ``labels`` as applied in the database
+    ``entry`` names, as the migrate step leaves it."""
     loader = MigrationLoader(None)
-    record(path, sorted(key for key in loader.disk_migrations if key[0] in labels))
+    record(entry, sorted(key for key in loader.disk_migrations if key[0] in labels))
 
 
 def filled(**entry: object) -> dict[str, Any]:
@@ -95,6 +74,12 @@ def _unblocked(django_db_blocker: Any) -> Iterator[None]:  # noqa: ANN401
     """Boot opens connections of its own, to files the tests make."""
     with django_db_blocker.unblock():
         yield
+
+
+@pytest.fixture
+def given(tmp_path: Path) -> Iterator[databases.Databases]:
+    with databases.given(tmp_path) as made:
+        yield made
 
 
 # Each state of a SQLite alias gets one id.
@@ -187,7 +172,7 @@ def test_boot_opens_through_a_project_factory_and_closes_what_it_opened(
 ) -> None:
     path = tmp_path / "own.sqlite3"
     if make is None:
-        migrated(path, "contenttypes")
+        migrated(databases.sqlite(path), "contenttypes")
     else:
         make(path)
     _OWN_MADE.clear()
@@ -203,7 +188,7 @@ def test_an_in_memory_uri_that_names_a_real_file_is_refused_as_in_memory(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "real.sqlite3"
-    migrated(path, "contenttypes")
+    migrated(databases.sqlite(path), "contenttypes")
     assert read(NAME=f"file:{path}?mode=memory&cache=shared") == [
         ("neolith.E007", f"database default: {IN_MEMORY}")
     ]
@@ -270,7 +255,7 @@ def test_a_refused_sqlite_alias_shows_no_part_of_its_name(tmp_path: Path) -> Non
 @pytest.mark.spec("APP-36")
 def test_a_file_with_a_schema_is_read_and_left_as_it_was(tmp_path: Path) -> None:
     path = tmp_path / "default.sqlite3"
-    migrated(path, "contenttypes")
+    migrated(databases.sqlite(path), "contenttypes")
     before = path.read_bytes()
     assert read(NAME=str(path)) == []
     assert read(NAME=f"file:{path}?mode=ro") == []
@@ -302,7 +287,7 @@ def test_a_project_s_own_sqlite_backend_is_judged_as_sqlite(tmp_path: Path) -> N
         ("neolith.E007", f"database default: {IN_MEMORY}")
     ]
     real = tmp_path / "real.sqlite3"
-    migrated(real, "contenttypes")
+    migrated(databases.sqlite(real), "contenttypes")
     assert read(lite, NAME=f"file:{real}?mode=memory&cache=shared") == [
         ("neolith.E007", f"database default: {IN_MEMORY}")
     ]
@@ -336,7 +321,6 @@ _HOSTED = [
 
 _MIGRATIONS = """
 import json
-import sqlite3
 import sys
 import threading
 
@@ -344,30 +328,19 @@ import django
 
 django.setup()
 
+from django.conf import settings
 from django.db import connections
 
 from neolith import _boot
+from tests import databases
 
-ROOT, RECORDS = sys.argv[3:5]
 
-
-def record(name, rows, *, again=False):
-    connection = sqlite3.connect(ROOT + "/" + name + ".sqlite3")
-    connection.execute(RECORDS)
-    if again:
-        connection.execute("DELETE FROM django_migrations")
-    connection.executemany(
-        "INSERT INTO django_migrations (app, name, applied) VALUES (?, ?, "
-        "'2026-01-01 00:00:00')",
-        rows,
-    )
-    connection.commit()
-    connection.close()
+def record(name, rows, **kwargs):
+    databases.record(settings.DATABASES[name], rows, **kwargs)
 
 
 def content(name):
-    with open(ROOT + "/" + name + ".sqlite3", "rb") as file:
-        return file.read()
+    return databases.content(settings.DATABASES[name])
 
 
 seen = []
@@ -422,28 +395,28 @@ print(json.dumps(found))
 
 
 @pytest.fixture(scope="module")
-def migrations(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
-    root = tmp_path_factory.mktemp("boot")
+def migrations(
+    tmp_path_factory: pytest.TempPathFactory,
+    django_db_blocker: Any,  # noqa: ANN401
+) -> dict[str, Any]:
     labels = ["default", *(app.rpartition(".")[2] for app in _HOSTED)]
-    databases = {
-        label: {"ENGINE": SQLITE, "NAME": str(root / f"{label}.sqlite3")}
-        for label in labels
-    }
-    body = _MIGRATIONS.replace("sys.argv[3:5]", repr([str(root), RECORDS]))
-    printed = in_built_host(
-        body,
-        _HOSTED,
-        {
-            "NEOLITH": {
-                "DATABASES": databases,
-                "UNDECLARED_APPS": ["django.contrib.contenttypes"],
-            }
-        },
-    )
+    root = tmp_path_factory.mktemp("boot")
+    with django_db_blocker.unblock(), databases.given(root) as given:
+        printed = in_built_host(
+            _MIGRATIONS,
+            _HOSTED,
+            {
+                "NEOLITH": {
+                    "DATABASES": given.entries(*labels),
+                    "UNDECLARED_APPS": ["django.contrib.contenttypes"],
+                }
+            },
+        )
     found: dict[str, Any] = json.loads(printed.splitlines()[-1])
     return found
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-33", "APP-34", "APP-35")
 def test_each_state_of_an_app_s_migrations_has_its_id(
     migrations: dict[str, Any],
@@ -473,6 +446,7 @@ def test_each_state_of_an_app_s_migrations_has_its_id(
     )
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-36")
 def test_the_read_writes_nothing_and_closes_its_connections(
     migrations: dict[str, Any],
@@ -481,6 +455,7 @@ def test_the_read_writes_nothing_and_closes_its_connections(
     assert migrations["closed"] == ["neolith-boot", []]
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-33", "APP-37")
 def test_a_current_schema_passes_beside_other_labels_rows(
     migrations: dict[str, Any],
@@ -491,6 +466,7 @@ def test_a_current_schema_passes_beside_other_labels_rows(
     assert migrations["current"] == []
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-34")
 def test_an_inconsistent_history_is_refused(migrations: dict[str, Any]) -> None:
     assert migrations["gap"] == [
@@ -537,15 +513,14 @@ print("logged", len(logged), sep="|")
 
 
 def _handler(
-    root: Path, fix: str = "pass", *, extra: str = "", **deployer: object
+    given: databases.Databases,
+    fix: str = "pass",
+    *,
+    extra: str = "",
+    **deployer: object,
 ) -> list[list[str]]:
     labels = ["fresh", *([extra] if extra else [])]
-    neolith = {
-        "DATABASES": {
-            label: {"ENGINE": SQLITE, "NAME": str(root / f"{label}.sqlite3")}
-            for label in labels
-        }
-    }
+    neolith = {"DATABASES": given.entries(*labels)}
     printed = in_built_host(
         _HANDLER.replace("FIX", fix),
         [f"tests.boot_apps.{label}" for label in labels],
@@ -554,39 +529,50 @@ def _handler(
     return [line.split("|") for line in printed.splitlines()]
 
 
+@pytest.mark.data_path
 @pytest.mark.conformance_case("lifecycle_a_database_with_no_schema_stops_boot")
 @pytest.mark.spec("APP-1", "APP-31")
-def test_boot_stops_a_handler_and_keeps_its_refusal(tmp_path: Path) -> None:
-    """The second handler is refused alike, though the database now exists:
-    Boot runs once per process."""
+def test_boot_stops_a_handler_and_keeps_its_refusal(
+    given: databases.Databases,
+) -> None:
+    """The second handler is refused alike, though the database now has its
+    schema: Boot runs once per process. Only SQLite has a state before a
+    schema (APP-31); an empty database on a server is judged by its
+    migrations (APP-33)."""
     fix = (
         "from django.core.management import call_command; "
         "call_command('migrate', 'fresh', database='fresh', verbosity=0)"
     )
-    lines = _handler(tmp_path, fix)
+    lines = _handler(given, fix)
     refusal = [
         "ImproperlyConfigured",
         "host: the host cannot boot:",
-        f"(neolith.E018) database fresh: {NO_DATABASE}",
+        {
+            "sqlite": f"(neolith.E018) database fresh: {NO_DATABASE}",
+            "postgresql": "(neolith.E009) app fresh: database fresh has 2 unapplied "
+            "migrations, the first is 0001_initial; run the migrate step",
+        }[given.vendor],
     ]
     assert lines[0] == ["1", *refusal]
     assert lines[1] == ["2", *refusal]
-    assert (tmp_path / "fresh.sqlite3").exists()
+    assert databases.touched(given.entry("fresh"))
     # Logged once, by the one run.
     assert lines[2] == ["logged", "1"]
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-33")
-def test_boot_passes_on_a_current_schema(tmp_path: Path) -> None:
-    record(tmp_path / "fresh.sqlite3", FRESH)
-    assert _handler(tmp_path)[:2] == [["1", "built"], ["2", "built"]]
+def test_boot_passes_on_a_current_schema(given: databases.Databases) -> None:
+    record(given.entry("fresh"), FRESH)
+    assert _handler(given)[:2] == [["1", "built"], ["2", "built"]]
 
 
+@pytest.mark.data_path
 @pytest.mark.conformance_case("lifecycle_a_pending_migration_stops_boot")
 @pytest.mark.spec("APP-33", "APP-1")
-def test_a_pending_migration_stops_a_handler(tmp_path: Path) -> None:
-    record(tmp_path / "fresh.sqlite3", [("fresh", "0001_initial")])
-    lines = _handler(tmp_path)
+def test_a_pending_migration_stops_a_handler(given: databases.Databases) -> None:
+    record(given.entry("fresh"), [("fresh", "0001_initial")])
+    lines = _handler(given)
     assert lines[0] == [
         "1",
         "ImproperlyConfigured",
@@ -622,9 +608,9 @@ def test_root_urlconf_is_set_and_imports(urlconf: object, message: str) -> None:
     assert _boot._urlconf_problems() == []
 
 
-def test_root_urlconf_stops_a_handler(tmp_path: Path) -> None:
-    record(tmp_path / "fresh.sqlite3", FRESH)
-    lines = _handler(tmp_path, ROOT_URLCONF="tests.no_such_urls")
+def test_root_urlconf_stops_a_handler(given: databases.Databases) -> None:
+    record(given.entry("fresh"), FRESH)
+    lines = _handler(given, ROOT_URLCONF="tests.no_such_urls")
     assert lines[0][:3] == ["1", "ImproperlyConfigured", "host: the host cannot boot:"]
     assert lines[0][3].startswith("settings: ROOT_URLCONF tests.no_such_urls cannot")
     assert lines[1][:2] == ["2", "ImproperlyConfigured"]
@@ -733,29 +719,19 @@ def test_the_test_session_booted_without_reading_a_schema() -> None:
 
 _ALL = """
 import json
-import sqlite3
-import sys
 
 import django
 
 django.setup()
 
+from django.conf import settings
+
 from neolith import _boot
+from tests import databases
 
-ROOT, RECORDS = sys.argv[3:5]
 
-
-def record(name, rows, schema=RECORDS):
-    connection = sqlite3.connect(ROOT + "/" + name + ".sqlite3")
-    connection.execute(schema)
-    if rows:
-        connection.executemany(
-            "INSERT INTO django_migrations (app, name, applied) VALUES (?, ?, "
-            "'2026-01-01 00:00:00')",
-            rows,
-        )
-    connection.commit()
-    connection.close()
+def record(name, rows):
+    databases.record(settings.DATABASES[name], rows)
 
 
 FILL
@@ -763,42 +739,51 @@ print(json.dumps(sorted([m.id, m.msg] for m in _boot.schema_messages())))
 """
 
 
-def _schema(tmp_path: Path, hosted: list[str], fill: str) -> list[list[str]]:
-    databases = {
-        app.rpartition(".")[2]: {
-            "ENGINE": SQLITE,
-            "NAME": str(tmp_path / f"{app.rpartition('.')[2]}.sqlite3"),
-        }
-        for app in hosted
+def _schema(
+    given: databases.Databases, hosted: list[str], fill: str, absent: Sequence[str] = ()
+) -> list[list[str]]:
+    """What the schema read refuses, once ``fill`` has run; the databases of
+    the labels in ``absent`` are never created."""
+    settings = {
+        label: given.absent(label) if label in absent else given.entry(label)
+        for label in (app.rpartition(".")[2] for app in hosted)
     }
-    body = _ALL.replace("sys.argv[3:5]", repr([str(tmp_path), RECORDS])).replace(
-        "FILL", fill
-    )
-    printed = in_built_host(body, hosted, {"NEOLITH": {"DATABASES": databases}})
+    body = _ALL.replace("FILL", fill)
+    printed = in_built_host(body, hosted, {"NEOLITH": {"DATABASES": settings}})
     found: list[list[str]] = json.loads(printed.splitlines()[-1])
     return found
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-31", "APP-34", "APP-35")
-def test_a_refused_alias_hides_no_check_of_the_code(tmp_path: Path) -> None:
+def test_a_refused_alias_hides_no_check_of_the_code(given: databases.Databases) -> None:
     """E008 and E013 need no database, so an alias with no database still
-    gets them, beside its own E018."""
+    gets them, beside its own E018, or on a server its E012."""
     found = _schema(
-        tmp_path,
+        given,
         ["tests.boot_apps.fresh", "tests.boot_apps.bare", "tests.boot_apps.leaning"],
         'record("fresh", [("fresh", "0001_initial"), ("fresh", "0002_more")])',
+        absent=["bare", "leaning"],
     )
-    assert [id_ for id_, _ in found] == [
-        "neolith.E008",
-        "neolith.E013",
-        "neolith.E018",
-        "neolith.E018",
+    # A server's alias is read only for the migrations of its app, and "bare"
+    # has none.
+    no_database = {
+        "sqlite": ["neolith.E018", "neolith.E018"],
+        "postgresql": ["neolith.E012"],
+    }[given.vendor]
+    assert sorted(id_ for id_, _ in found) == sorted(
+        ["neolith.E008", "neolith.E013", *no_database]
+    )
+    assert [msg for id_, msg in found if id_ == "neolith.E013"] == [
+        "app leaning: migration 0001_initial depends on fresh"
     ]
-    assert found[1][1] == "app leaning: migration 0001_initial depends on fresh"
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-34")
-def test_one_app_s_broken_migrations_hide_no_other_app(tmp_path: Path) -> None:
+def test_one_app_s_broken_migrations_hide_no_other_app(
+    given: databases.Databases,
+) -> None:
     """Each app whose migrations do not load, or break the graph, gets its
     own E010; an app that depends on one keeps its own E013; the others are
     read as if the broken apps were absent."""
@@ -813,7 +798,7 @@ def test_one_app_s_broken_migrations_hide_no_other_app(tmp_path: Path) -> None:
     ]
     fill = "\n".join(f"record({app!r}, [])" for app in apps[1:])
     found = _schema(
-        tmp_path,
+        given,
         [f"tests.boot_apps.{app}" for app in apps],
         f'record("fresh", [("fresh", "0001_initial")])\n{fill}',
     )
@@ -838,14 +823,15 @@ def test_one_app_s_broken_migrations_hide_no_other_app(tmp_path: Path) -> None:
     ] in found
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-34")
 def test_a_graph_no_app_can_be_given_stops_every_migration_read(
-    tmp_path: Path,
+    given: databases.Databases,
 ) -> None:
     """Two apps whose migrations depend on each other: no one label is to
     blame, so one E010 stands for the graph, and no migration is read."""
     found = _schema(
-        tmp_path,
+        given,
         ["tests.boot_apps.cyca", "tests.boot_apps.cycb", "tests.boot_apps.fresh"],
         'record("fresh", [])\nrecord("cyca", [])\nrecord("cycb", [])',
     )
@@ -855,13 +841,15 @@ def test_a_graph_no_app_can_be_given_stops_every_migration_read(
     )
 
 
+@pytest.mark.data_path
 def test_a_database_that_cannot_be_read_is_refused_for_each_label_on_it(
-    tmp_path: Path,
+    given: databases.Databases,
 ) -> None:
     found = _schema(
-        tmp_path,
+        given,
         ["tests.boot_apps.fresh", "tests.boot_apps.forked"],
-        'record("fresh", [], schema="CREATE TABLE django_migrations (x INTEGER)")\n'
+        'databases.execute(settings.DATABASES["fresh"], '
+        '"CREATE TABLE django_migrations (x INTEGER)")\n'
         'record("forked", [("forked", "0001_initial")])',
     )
     assert found[0] == [
@@ -877,36 +865,29 @@ def test_a_database_that_cannot_be_read_is_refused_for_each_label_on_it(
 _SQUASHED = """
 import itertools
 import json
-import sqlite3
-import sys
 
 import django
 
 django.setup()
 
+from django.conf import settings
 from django.db import connections
 from django.db.migrations.exceptions import InconsistentMigrationHistory
 from django.db.migrations.executor import MigrationExecutor
 from django.db.migrations.loader import MigrationLoader
 
 from neolith import _boot
+from tests import databases
 
-ROOT, RECORDS = sys.argv[3:5]
-PATH = ROOT + "/squashed.sqlite3"
 NAMES = ["0001_initial", "0002_two", "0001_squashed_0002_two", "0003_three"]
 found = []
 for size in range(len(NAMES) + 1):
     for rows in itertools.combinations(NAMES, size):
-        connection = sqlite3.connect(PATH)
-        connection.execute(RECORDS)
-        connection.execute("DELETE FROM django_migrations")
-        connection.executemany(
-            "INSERT INTO django_migrations (app, name, applied) VALUES "
-            "('squashed', ?, '2026-01-01 00:00:00')",
-            [(name,) for name in rows],
+        databases.record(
+            settings.DATABASES["squashed"],
+            [("squashed", name) for name in rows],
+            again=True,
         )
-        connection.commit()
-        connection.close()
         boot = [
             [m.id, m.msg]
             for m in _boot.schema_messages()
@@ -941,20 +922,18 @@ print(json.dumps(found))
 """
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-33", "APP-34")
 def test_boot_judges_a_history_as_django_does_over_every_set_of_rows(
-    tmp_path: Path,
+    given: databases.Databases,
 ) -> None:
     """Every subset of a squashed app's rows: Boot refuses exactly the
     histories Django's ``check_consistent_history`` refuses (E010), and
     finds unapplied exactly what Django's own planner would apply (E009)."""
-    path = tmp_path / "squashed.sqlite3"
-    record(path, [])
-    body = _SQUASHED.replace("sys.argv[3:5]", repr([str(tmp_path), RECORDS]))
     printed = in_built_host(
-        body,
+        _SQUASHED,
         ["tests.boot_apps.squashed"],
-        {"NEOLITH": {"DATABASES": {"squashed": {"ENGINE": SQLITE, "NAME": str(path)}}}},
+        {"NEOLITH": {"DATABASES": given.entries("squashed")}},
     )
     cases = json.loads(printed.splitlines()[-1])
     assert len(cases) == 16
@@ -969,9 +948,11 @@ def test_boot_judges_a_history_as_django_does_over_every_set_of_rows(
 # Boot cannot hang, and always keeps an outcome.
 
 
-def test_a_handler_built_while_the_urlconf_loads_is_refused(tmp_path: Path) -> None:
-    record(tmp_path / "fresh.sqlite3", FRESH)
-    lines = _handler(tmp_path, ROOT_URLCONF="tests.reentrant_urls")
+def test_a_handler_built_while_the_urlconf_loads_is_refused(
+    given: databases.Databases,
+) -> None:
+    record(given.entry("fresh"), FRESH)
+    lines = _handler(given, ROOT_URLCONF="tests.reentrant_urls")
     assert lines[0][:3] == ["1", "ImproperlyConfigured", "host: the host cannot boot:"]
     assert lines[0][3] == (
         "settings: ROOT_URLCONF tests.reentrant_urls cannot be imported: "
@@ -981,10 +962,13 @@ def test_a_handler_built_while_the_urlconf_loads_is_refused(tmp_path: Path) -> N
     )
 
 
-def test_a_handler_built_by_a_migration_module_is_refused(tmp_path: Path) -> None:
+@pytest.mark.data_path
+def test_a_handler_built_by_a_migration_module_is_refused(
+    given: databases.Databases,
+) -> None:
     """The migrations are read on Boot's own thread, which the guard covers
     too: the module's import fails, and only its app is refused for it."""
-    lines = _handler(tmp_path, extra="handlerbuilt")
+    lines = _handler(given, extra="handlerbuilt")
     assert lines[0][:3] == ["1", "ImproperlyConfigured", "host: the host cannot boot:"]
     assert any(
         line.startswith(
@@ -1054,10 +1038,11 @@ def test_a_stopped_test_boot_is_kept_as_a_test_boot(
     assert kept.tests
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-1")
-def test_a_urlconf_refusal_hides_no_schema_refusal(tmp_path: Path) -> None:
-    record(tmp_path / "fresh.sqlite3", [("fresh", "0001_initial")])
-    lines = _handler(tmp_path, ROOT_URLCONF="tests.no_such_urls")
+def test_a_urlconf_refusal_hides_no_schema_refusal(given: databases.Databases) -> None:
+    record(given.entry("fresh"), [("fresh", "0001_initial")])
+    lines = _handler(given, ROOT_URLCONF="tests.no_such_urls")
     assert lines[0][2:] == [
         "host: the host cannot boot:",
         "settings: ROOT_URLCONF tests.no_such_urls cannot be imported: "
@@ -1100,7 +1085,7 @@ def test_each_admin_registration_is_warned_once_or_silenced(
     tmp_path: Path, silenced: bool
 ) -> None:
     path = tmp_path / "default.sqlite3"
-    migrated(path, "contenttypes")
+    migrated(databases.sqlite(path), "contenttypes")
     printed = in_built_host(
         _WARNED,
         host_apps.HOSTED,
@@ -1128,22 +1113,20 @@ def test_each_admin_registration_is_warned_once_or_silenced(
         assert at_boot == [warning.format("boot_urls.ProjectAdmin")]
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-34")
 def test_conflicting_migrations_of_an_undeclared_app_on_default_are_refused(
-    tmp_path: Path,
+    given: databases.Databases,
 ) -> None:
-    path = tmp_path / "default.sqlite3"
-    migrated(path, "contenttypes")
-    record(path, [("boot_undeclared", "0001_initial")])
-    body = _ALL.replace("sys.argv[3:5]", repr([str(tmp_path), RECORDS])).replace(
-        "FILL", ""
-    )
+    default = given.entry("default")
+    migrated(default, "contenttypes")
+    record(default, [("boot_undeclared", "0001_initial")])
     printed = in_built_host(
-        body,
+        _ALL.replace("FILL", ""),
         host_apps.HOSTED,
         {
             "NEOLITH": {
-                "DATABASES": {"default": {"ENGINE": SQLITE, "NAME": str(path)}},
+                "DATABASES": {"default": default},
                 "UNDECLARED_APPS": [
                     "django.contrib.contenttypes",
                     "tests.boot_undeclared",
@@ -1175,8 +1158,9 @@ print(json.dumps(sorted(edges)))
 """
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-35")
-def test_every_edge_between_two_apps_is_refused(tmp_path: Path) -> None:
+def test_every_edge_between_two_apps_is_refused(given: databases.Databases) -> None:
     """Each source of an edge in Django's graph: a dependency by name, by
     ``__latest__``, by ``__first__`` and through a swappable setting, and a
     ``run_before``, from either side; a squash keeps to its own app. A
@@ -1187,10 +1171,7 @@ def test_every_edge_between_two_apps_is_refused(tmp_path: Path) -> None:
         [f"tests.boot_apps.{app}" for app in apps],
         {
             "NEOLITH": {
-                "DATABASES": {
-                    alias: {"ENGINE": SQLITE, "NAME": str(tmp_path / alias)}
-                    for alias in ["default", *apps]
-                },
+                "DATABASES": given.entries("default", *apps),
                 "UNDECLARED_APPS": [
                     "django.contrib.contenttypes",
                     "django.contrib.auth",

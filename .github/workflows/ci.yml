@@ -147,3 +147,44 @@ jobs:
           name: conformance-run-${{ matrix.python }}-django${{ matrix.django }}-${{ matrix.arch }}
           path: conformance-run-${{ matrix.python }}-django${{ matrix.django }}-${{ matrix.arch }}.json
           if-no-files-found: error
+
+  postgres:
+    # The tests marked data_path (one alias per app, the router, the migrate
+    # step, Boot's checks and the example) on a database server. Every other
+    # job runs them, and the rest of the suite, on SQLite. This job writes no
+    # conformance run and no spec trace: it runs a part of the suite only.
+    name: Data path on PostgreSQL
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    services:
+      postgres:
+        # postgres:17, the multi-platform image.
+        image: postgres@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
+        env:
+          # No password: the server lives as long as this job, on its runner.
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready --username postgres --host 127.0.0.1"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+      - name: Install the built package, not the source tree
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install . --group test --group postgres "Django~=6.1.0"
+      - name: Test the data path (deprecation warnings are errors)
+        env:
+          NEOLITH_TEST_DATABASE: postgresql
+          NEOLITH_TEST_SERVER: 127.0.0.1:5432
+        run: python -m pytest -m data_path

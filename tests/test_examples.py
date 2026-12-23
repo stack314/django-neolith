@@ -13,6 +13,10 @@ on time (T3).
 
 ``COMMANDS`` is every ``neolith`` command these tests run, written once: the
 tests run what it lists, and the guide's commands must be among them.
+
+The example names SQLite files. When ``tests/databases.py`` is given a server,
+the two tests that run catalog change the databases, and nothing else, in the
+host modules of their copy of the example.
 """
 
 import contextlib
@@ -24,14 +28,15 @@ import shlex
 import shutil
 import socket
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 import pytest
 from markdown_it import MarkdownIt
 
-from tests import loopback, serving
+from tests import databases, loopback, serving
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 GUIDE = EXAMPLES / "README.md"
@@ -82,6 +87,50 @@ def app_hashes(project: Path) -> dict[str, str]:
                 digest.update(name + b"\0" + str(len(data)).encode() + b"\0" + data)
         found[app] = digest.hexdigest()
     return found
+
+
+@pytest.fixture
+def given(
+    tmp_path: Path,
+    django_db_blocker: Any,  # noqa: ANN401
+) -> Iterator[databases.Databases]:
+    with django_db_blocker.unblock(), databases.given(tmp_path) as made:
+        yield made
+
+
+# The host modules that hold catalog, and so name its database.
+WITH_CATALOG = ("one_host", "catalog_alone", "primary")
+
+
+def name_databases(project: Path, given: databases.Databases, *folders: str) -> None:
+    """On a server, end each host module of ``project`` that holds catalog
+    with the connection settings a deployer would write there: one database
+    for each of ``folders``, the last part of ``EXAMPLE_DATA``, where the
+    example keeps one file. On SQLite the modules stay as they are."""
+    if given.vendor == "sqlite":
+        return
+    entries = given.entries(*folders)
+    for name in WITH_CATALOG:
+        with (project / "hosts" / f"{name}.py").open("a", encoding="utf-8") as module:
+            module.write(
+                f'\nNEOLITH["DATABASES"] = {{"catalog": {entries!r}[DATA.name]}}\n'
+            )
+
+
+def copies_free(
+    root: Path, given: databases.Databases, folder: str, isbn: str
+) -> object:
+    """The copies catalog's own database records for ``isbn``, read from the
+    database that ``folder`` stands for."""
+    files = sorted(root.rglob("*.sqlite3"))
+    if given.vendor == "sqlite":
+        entry = databases.sqlite(root / folder / "catalog.sqlite3")
+    else:
+        entry = given.entry(folder)
+        assert files == [], "a host kept its records in a file, not on the server"
+    query = f"SELECT copies_free FROM catalog_title WHERE isbn = '{isbn}'"  # noqa: S608
+    [(copies,)] = databases.rows(entry, query)
+    return copies
 
 
 class Runs:
@@ -136,12 +185,16 @@ def _shape(arguments: list[str], apps: tuple[str, ...], settings: str) -> list[s
     ]
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("OVR-5")
-def test_one_app_code_attached_and_detached(tmp_path: Path) -> None:
+def test_one_app_code_attached_and_detached(
+    tmp_path: Path, given: databases.Databases
+) -> None:
     project = tmp_path / "examples"
     shutil.copytree(
         EXAMPLES, project, ignore=shutil.ignore_patterns("__pycache__", ".data")
     )
+    name_databases(project, given, "attached", "detached")
     before = app_hashes(project)
     secret = secrets.token_urlsafe(32)
     runs = Runs(project)
@@ -191,6 +244,9 @@ def test_one_app_code_attached_and_detached(tmp_path: Path) -> None:
     assert [status for status, _ in attached_replies] == [200, 200, 409]
     assert attached_replies[2][1] == {"kind": "conflict"}
     assert (stopped[0], json.loads(stopped[1])) == (503, {"kind": "unavailable"})
+    # In each mode the hold is in the database that mode was given.
+    for folder in ("attached", "detached"):
+        assert copies_free(tmp_path, given, folder, ISBN) == 0
     # Each call went over HTTP when detached, and only then.
     for line in ("POST /catalog/v1/find", "POST /catalog/v1/hold"):
         found = [text for _, text in catalog.lines if line in text]
@@ -341,12 +397,16 @@ def _count(host: serving.Host, text: str) -> int:
     return sum(1 for _, line in host.lines if text in line)
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("OVR-4", "OVR-5")
-def test_both_at_once_moves_only_an_idempotent_call(tmp_path: Path) -> None:
+def test_both_at_once_moves_only_an_idempotent_call(
+    tmp_path: Path, given: databases.Databases
+) -> None:
     project = tmp_path / "examples"
     shutil.copytree(
         EXAMPLES, project, ignore=shutil.ignore_patterns("__pycache__", ".data")
     )
+    name_databases(project, given, "shared")
     before = app_hashes(project)
     secret = secrets.token_urlsafe(32)
     data = {"EXAMPLE_DATA": str(tmp_path / "shared"), KEY_VARIABLE: secret}
@@ -438,6 +498,9 @@ def test_both_at_once_moves_only_an_idempotent_call(tmp_path: Path) -> None:
         for host in hosts:
             host.close()
 
+    # One hold through each of A and B, both in the one database they share.
+    assert copies_free(tmp_path, given, "shared", ISBN) == 0
+    assert copies_free(tmp_path, given, "shared", PRIDE) == 1
     assert app_hashes(project) == before
     assert set(runs.cwds) == {project}
     for arguments in runs.arguments:
