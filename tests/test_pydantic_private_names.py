@@ -8,8 +8,11 @@ it was, which module of neolith uses it and what to read again.
 ``__pydantic_core_schema__``, ``__private_attributes__``, ``__reduce__`` of a
 serializer or validator, and all but one of the functions of
 ``pydantic_core.core_schema`` that neolith calls have no test here: without
-one of them no contract can be declared, so the test host does not boot and no
-test runs.
+one of them a contract of the test host cannot be declared, so the host does
+not boot and no test runs. The same happens if Pydantic's classes lose
+``__pydantic_complete__`` or ``__pydantic_serializer__``: the tests for these
+two report only that the first holds another value, or that pydantic-core no
+longer reads one of them.
 """
 
 from __future__ import annotations
