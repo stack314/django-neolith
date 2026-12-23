@@ -19,6 +19,15 @@ from tests import databases
 ROOT = Path(__file__).resolve().parents[1]
 ASKED = {databases.DATABASE: "postgresql", databases.SERVER: "127.0.0.1:5432"}
 
+# Changes that SQLite has no statement for.
+_ON_THE_SERVER = {
+    "sqlite": [],
+    "postgresql": [
+        "ALTER TABLE bare ALTER COLUMN name TYPE varchar(20)",
+        "ALTER TABLE bare ADD CONSTRAINT positive CHECK (id > 0)",
+    ],
+}
+
 
 def test_a_server_is_used_only_when_it_is_asked_for() -> None:
     assert databases.server({}) is None
@@ -76,9 +85,10 @@ def test_each_label_gets_a_database_of_its_own_where_the_run_asks_for_it(
         databases.record(one, [("app", "0001_initial")], again=True)
         assert databases.content(one) != before
         # So does a change of the schema that touches no row.
-        databases.execute(one, "CREATE TABLE bare (id integer)")
+        databases.execute(one, "CREATE TABLE bare (id integer, name varchar(10))")
         for change in (
             "ALTER TABLE bare ADD COLUMN more integer",
+            *_ON_THE_SERVER[given.vendor],
             "CREATE INDEX bare_more ON bare (more)",
             "CREATE VIEW seen AS SELECT id FROM bare",
         ):
@@ -119,7 +129,9 @@ def test_the_server_job_runs_the_marked_tests_on_the_server_it_starts() -> None:
         assert not {databases.DATABASE, databases.SERVER} & set(step.get("env", {}))
 
 
-@pytest.mark.parametrize("name", ["app_database", "boot", "examples", "run"])
+@pytest.mark.parametrize(
+    "name", ["app_database", "boot", "databases", "examples", "run"]
+)
 def test_each_file_of_the_data_path_keeps_marked_tests(name: str) -> None:
     """The server's job passes with fewer tests as it does with all."""
     text = (ROOT / "tests" / f"test_{name}.py").read_text(encoding="utf-8")

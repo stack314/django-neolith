@@ -48,14 +48,18 @@ _RECORDS = {
     ),
 }
 
-# A server's schema, which its rows do not show: a column added to an empty
-# table, an index, a view.
-_COLUMNS = (
-    "SELECT table_name, column_name, data_type, is_nullable, column_default "
+# A server's schema, which its rows do not show: the columns of its tables and
+# views, the constraints, the indexes, and what each view selects.
+_SCHEMA = (
+    "SELECT table_name, column_name, data_type, character_maximum_length, "
+    "numeric_precision, numeric_scale, is_nullable, column_default "
     "FROM information_schema.columns WHERE table_schema = 'public' "
-    "ORDER BY table_name, ordinal_position"
+    "ORDER BY table_name, ordinal_position",
+    "SELECT conrelid::regclass::text, conname, pg_get_constraintdef(oid) "
+    "FROM pg_constraint WHERE connamespace = 'public'::regnamespace ORDER BY 1, 2",
+    "SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' ORDER BY 1",
+    "SELECT viewname, definition FROM pg_views WHERE schemaname = 'public' ORDER BY 1",
 )
-_INDEXES = "SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' ORDER BY 1"
 
 
 def server(environ: Mapping[str, str]) -> tuple[str, str] | None:
@@ -188,18 +192,16 @@ def touched(entry: Mapping[str, Any]) -> bool:
 
 def content(entry: Mapping[str, Any]) -> object:
     """What the database holds, to compare with itself later: the bytes of a
-    SQLite file; on the server, the columns of each table and view, the
-    indexes, and each table's rows, each with the transaction that wrote it,
-    so a row written again counts as a change."""
+    SQLite file; on the server, the schema, and each table's rows, each with
+    the transaction that wrote it, so a row written again counts as a change."""
     if entry["ENGINE"] == SQLITE:
         return Path(entry["NAME"]).read_bytes()
     return (
-        rows(entry, _COLUMNS),
-        rows(entry, _INDEXES),
+        [rows(entry, query) for query in _SCHEMA],
         {
             table: rows(
                 entry,
-                f'SELECT t.xmin::text, t::text FROM "{table}" t ORDER BY 2',  # noqa: S608
+                f'SELECT t.xmin::text, t::text FROM "{table}" t ORDER BY 2, 1',  # noqa: S608
             )
             for table in tables(entry)
         },
