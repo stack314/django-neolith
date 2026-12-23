@@ -22,7 +22,7 @@ classifiers = [
     "Framework :: Django :: 5.2",
     "Framework :: Django :: 6.1",
     "Intended Audience :: Developers",
-    "Operating System :: OS Independent",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.12",
@@ -37,6 +37,7 @@ classifiers = [
 neolith = "neolith._cli:main"
 
 [project.urls]
+Documentation = "https://docs.stack314.com/neolith/"
 Repository = "https://github.com/stack314/django-neolith"
 Issues = "https://github.com/stack314/django-neolith/issues"
 Changelog = "https://github.com/stack314/django-neolith/blob/main/CHANGELOG.md"
@@ -101,6 +102,10 @@ workflows = ["zizmor==1.33.1", "pyyaml==6.0.4"]
 # scripts/lock.sh makes the hashed requirements files in .github/locks with
 # uv, pinned exactly here so a refresh does not depend on the tool's drift.
 lock = ["uv==0.13.14"]
+# The scheduled workflow audits what a fresh install of the package resolves
+# with pip-audit. CI only; installed from .github/locks/audit.txt, by version
+# and hash (scripts/lock.sh).
+audit = ["pip-audit>=2.10"]
 dev = [{ include-group = "test" }, { include-group = "lint" }]
 
 [tool.hatch.version]
