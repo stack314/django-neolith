@@ -2088,8 +2088,11 @@ class Resolver:
 
     def fill(self, pool: Pool, count: int = 4) -> None:
         """Leave ``count`` resolutions running that no call waits on."""
-        while len(pool._running) < count:
+        for _ in range(10 * count):  # a slow machine can end one before it begins
+            if len(pool._running) == count:
+                break
             assert fails(pool, deadline=now() + 0.05).kind == "timeout"
+        assert len(pool._running) == count
         self.began(count)
         assert pool._lookup is None
         CountingEvent.waiting = 0
@@ -2400,6 +2403,54 @@ def test_an_interrupted_start_leaves_no_resolution_running_uncounted(
     resolver.began(0)
     assert not capped._running
     assert capped._lookup is None
+
+
+def test_a_call_whose_time_is_up_when_the_first_to_end_fails_starts_none(
+    resolver: Resolver, capped: Pool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    late = threading.Event()
+    monkeypatch.setattr(_http, "_now", lambda: now() + (60 if late.is_set() else 0))
+    resolver.fill(capped)
+    caller = Caller(capped)
+    waits(1)
+    late.set()
+    resolver.release(0, found=False)
+    error = caller.ended()
+    assert isinstance(error, ClientError)
+    assert error.kind == "unavailable"
+    assert "no connection within 10 seconds" in error.message
+    resolver.began(4)
+
+
+def test_a_resolution_that_cannot_wake_the_waiting_calls_holds_up_no_other_call(
+    resolver: Resolver, capped: Pool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An interrupt in Event.wait can leave the event's own lock held, and set()
+    # then never returns. The pool's lock must not be held around it.
+    resolver.fill(capped)
+    caller = Caller(capped)
+    waits(1)
+    first = capped._first
+    assert first is not None
+    real, waking, go = first.done.set, threading.Event(), threading.Event()
+
+    def stuck() -> None:
+        waking.set()
+        go.wait(30)
+        real()
+
+    monkeypatch.setattr(first.done, "set", stuck)
+    try:
+        resolver.held[0].found = True
+        resolver.held[0].end.set()
+        assert waking.wait(10)
+        after = Caller(capped)
+        resolver.began(5)
+        resolver.release(4, found=True)
+        assert after.ended() == SERVED
+    finally:
+        go.set()
+    assert caller.ended() == SERVED
 
 
 class Bug(Exception):

@@ -496,16 +496,19 @@ class Pool:
         except Exception as error:
             lookup.error = error
         finally:
+            first = None
             with self._lock:
                 if self._lookup is lookup:
                     self._lookup = None
                 if lookup in self._running:
                     self._running.remove(lookup)
                     first, self._first = self._first, None
-                    if first is not None:
-                        first.result = lookup.result
-                        first.done.set()
+            # An interrupt in Event.wait can leave the event's own lock held,
+            # and set() then never returns: not while the pool's lock is held.
             lookup.done.set()
+            if first is not None:
+                first.result = lookup.result
+                first.done.set()
 
     def _connect(self, until: float) -> socket.socket:
         """Resolve the name and try each address, by ``until`` at the latest."""
