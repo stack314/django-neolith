@@ -800,9 +800,6 @@ def test_each_form_round_trips_from_its_description(
     annotation: object, described: dict[str, Any], data: st.DataObject
 ) -> None:
     value = data.draw(admitted_by(described))
-    # python-jsonschema and hypothesis read "$" as Python does, so a final
-    # newline can be drawn; spec 01 refuses it (see above).
-    assume(not (isinstance(value, str) and value.endswith("\n")))
     read = _read(annotation, value)
     sent = _written(annotation, read)
     assert _is_valid(described, sent)
