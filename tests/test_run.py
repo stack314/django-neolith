@@ -33,7 +33,7 @@ from django.core.servers.basehttp import ThreadedWSGIServer, WSGIRequestHandler
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from neolith import _checks, _cli, _server
+from neolith import __version__, _checks, _cli, _server
 from tests import loopback
 from tests.hosting import NEOLITH_KEYS
 
@@ -1687,6 +1687,41 @@ def test_python_m_neolith_is_the_command_line(site: Site) -> None:
     ran = site.neolith("--help")
     assert ran.returncode == 0
     assert ran.stdout.startswith("usage: neolith ")
+
+
+# Prints, once the command line has exited, whether Django was set up.
+_VERSION = """
+from django.apps import apps
+from django.conf import settings
+from neolith._cli import main
+try:
+    main(["--version"])
+finally:
+    print(settings.configured, apps.apps_ready)
+"""
+
+
+def test_the_version_is_printed_without_a_command_or_a_host(site: Site) -> None:
+    """The site holds no deployer's module, and ``DJANGO_SETTINGS_MODULE``
+    names a module that does not exist, so a read of either would fail."""
+    env = {**site.env(), "DJANGO_SETTINGS_MODULE": "absent"}
+    ran = site.neolith("--version", env=env)
+    assert ran.returncode == 0, ran.stderr
+    assert (ran.stdout, ran.stderr) == (f"neolith {__version__}\n", "")
+
+    script = site.root / "print_version.py"
+    script.write_text(_VERSION, encoding="utf-8")
+    ran = subprocess.run(  # noqa: S603
+        [sys.executable, "-W", "error", str(script)],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=site.root,
+        timeout=_WAIT,
+        env=env,
+    )
+    assert ran.returncode == 0, ran.stderr
+    assert ran.stdout == f"neolith {__version__}\nFalse False\n"
 
 
 # The migrate step.
