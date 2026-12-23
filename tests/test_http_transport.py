@@ -418,9 +418,7 @@ def _head(request: bytes) -> list[str]:
 def test_the_request_carries_each_field_in_its_one_form_and_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    clock = _Clock()
-    monkeypatch.setattr(_context, "now", clock)
-    monkeypatch.setattr(_http, "_now", clock)
+    _held(monkeypatch)
     provider = Recorded(_response(200, b'{"n":1}'))
     fields = _context.root_fields("shop", requires=("desk.v1",), principal=ALICE)
     with (
@@ -503,9 +501,7 @@ def test_a_call_with_no_principal_deadline_or_tracestate_sends_no_field_for_it()
 def test_the_budget_is_read_once_a_connection_is_ready(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    clock = _Clock()
-    monkeypatch.setattr(_context, "now", clock)
-    monkeypatch.setattr(_http, "_now", clock)
+    clock = _held(monkeypatch)
     provider = Recorded(_response(200, b'{"n":1}'))
     with _desk(provider.script) as (connector, peer), _root():
         opener = peer.open
@@ -525,9 +521,7 @@ def test_the_budget_is_read_once_a_connection_is_ready(
 def test_a_budget_under_1_ms_once_connected_fails_with_timeout_unsent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    clock = _Clock()
-    monkeypatch.setattr(_context, "now", clock)
-    monkeypatch.setattr(_http, "_now", clock)
+    clock = _held(monkeypatch)
     provider = Recorded(_response(200, b'{"n":1}'))
     minted: list[str] = []
     real = _caller.Callers.mint
@@ -590,6 +584,20 @@ class _Clock:
 
     def __call__(self) -> float:
         return self.time
+
+
+def _held(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    """The clock deadlines and budgets are read from, held by the test.
+
+    The HTTP client's own clock stands ten seconds before it. The client gives
+    its sockets the time left on that clock, and a socket waits in real time:
+    on one clock, a call with 1 ms left would have 1 ms for its answer, which
+    a busy machine does not keep.
+    """
+    clock = _Clock()
+    monkeypatch.setattr(_context, "now", clock)
+    monkeypatch.setattr(_http, "_now", lambda: clock() - 10)
+    return clock
 
 
 # HTTP-18: refused before anything is sent.
@@ -818,10 +826,8 @@ def test_a_budget_is_the_most_milliseconds_that_do_not_pass_the_deadline(
 def test_both_ways_of_giving_a_deadline_agree_on_the_last_millisecond(
     monkeypatch: pytest.MonkeyPatch, clock_at: float, by: str
 ) -> None:
-    clock = _Clock()
+    clock = _held(monkeypatch)
     clock.time = clock_at
-    monkeypatch.setattr(_context, "now", clock)
-    monkeypatch.setattr(_http, "_now", clock)
     for timeout, sent in ((0.00099998, False), (0.001, True), (0.0015, True)):
         root = timeout if by == "scope" else None
         own = timeout if by == "own" else None
