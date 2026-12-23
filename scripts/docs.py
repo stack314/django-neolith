@@ -72,11 +72,13 @@ the sdist on PyPI of its newest final release (``releases_from`` says which),
 whose sha256 must match PyPI's, with that release's own ``scripts/docs.py``
 and ``docs`` group, as a release build. The newest is ``latest``. The files of
 ``root_files`` go at the top: ``_redirects`` (the URL contract of
-``REDIRECTS``), ``versions.json``, ``llms.txt`` and ``404.html``. It then
-checks them: each file is there, each redirect line is valid, each URL of
-``old_urls`` and each rule's source leads to a page, each link of
-``llms.txt``, ``versions.json`` and ``404.html`` leads to a page, and
-``404.html`` and ``llms.txt`` meet the rules of pages the site writes.
+``REDIRECTS``), ``versions.json``, ``llms.txt``, ``sitemap.xml`` and
+``404.html``. It then checks them: each file is there, each redirect line is
+valid, each URL of ``old_urls`` and each rule's source leads to a page, each
+link of ``llms.txt``, ``versions.json`` and ``404.html`` leads to a page,
+``sitemap.xml`` lists the pages of the newest release that search engines are
+to index (``indexed_pages``) and no other, and ``404.html`` and ``llms.txt``
+meet the rules of pages the site writes.
 """
 
 from __future__ import annotations
@@ -100,6 +102,7 @@ import tarfile
 import tomllib
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from html import escape
@@ -2096,6 +2099,50 @@ def llms_file(latest: Release, html: Path | None = None) -> str:
     return "\n".join(lines) + "\n"
 
 
+#: The namespace of a sitemap's elements, as sitemaps.org defines it.
+SITEMAP_NAMESPACE = "http://www.sitemaps.org/schemas/sitemap/0.9"
+
+
+def indexed_pages(html: Path) -> list[str]:
+    """The pages of ``html`` a search engine is to index, by path, sorted.
+
+    Each path is URL-encoded and ends in a slash; the home page's is empty.
+    The search page has no content of its own, so it is left out, and so is a
+    page whose robots meta says ``noindex``. There are none when ``html`` is
+    not a directory.
+    """
+    found: list[str] = []
+    for path in html.rglob("index.html"):
+        rel = path.relative_to(html).as_posix()
+        if rel == "search/index.html":
+            continue
+        page = _Page()
+        page.feed(path.read_text(encoding="utf-8", errors="replace"))
+        page.close()
+        if not any("noindex" in robots.lower() for robots in page.robots):
+            found.append(urllib.parse.quote(rel.removesuffix("index.html")))
+    return sorted(found)
+
+
+def sitemap_file(latest: Release, html: Path | None = None) -> str:
+    """``sitemap.xml``, in the form sitemaps.org describes: the newest release.
+
+    It lists the pages of ``indexed_pages`` in ``html``, the newest release's
+    site, at their ``X.Y`` address, since ``latest`` redirects; by default
+    (None), only the home page, which every release has. It gives no date,
+    since the build knows none that is true of one page.
+    """
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        f'<urlset xmlns="{SITEMAP_NAMESPACE}">',
+    ]
+    lines += [
+        f"<url><loc>{escape(f'{SITE_URL}{latest.series}/{path}')}</loc></url>"
+        for path in ([""] if html is None else indexed_pages(html))
+    ]
+    return "\n".join([*lines, "</urlset>"]) + "\n"
+
+
 def not_found_file(latest: Release) -> str:
     """``404.html``: a page that loads nothing, so it reads the same at any depth.
 
@@ -2130,7 +2177,8 @@ def root_files(
     """The files at the top of the published site, by name.
 
     ``html`` is the newest release's site, which ``llms.txt``'s pages must be
-    in (see ``llms_file``).
+    in (see ``llms_file``) and whose pages ``sitemap.xml`` lists (see
+    ``sitemap_file``).
 
     Raises:
         DocsError: ``releases`` is empty.
@@ -2141,6 +2189,7 @@ def root_files(
         "_redirects": redirects_file(root, releases[0]),
         "versions.json": versions_file(releases),
         "llms.txt": llms_file(releases[0], html),
+        "sitemap.xml": sitemap_file(releases[0], html),
         "404.html": not_found_file(releases[0]),
     }
 
@@ -2290,7 +2339,7 @@ def old_urls(root: Path) -> list[str]:
 
 
 #: The files ``root_files`` writes at the top of the site.
-ROOT_FILES = ("_redirects", "versions.json", "llms.txt", "404.html")
+ROOT_FILES = ("_redirects", "versions.json", "llms.txt", "sitemap.xml", "404.html")
 
 
 def root_problems(root: Path, site: Path, latest: Path | None = None) -> list[str]:
@@ -2306,11 +2355,14 @@ def root_problems(root: Path, site: Path, latest: Path | None = None) -> list[st
         One line per problem: a file missing, a bad redirect line, a URL of
         ``old_urls`` or a rule's source that leads to no page, a link of
         ``versions.json``, ``llms.txt`` or ``404.html`` that leads to no page,
+        a ``sitemap.xml`` that does not parse, lists no page, or differs from
+        the pages it is to list (``_sitemap_problems``),
         no ``noindex`` in ``404.html``, and what the rules of pages the site
         writes refuse in ``404.html`` and ``llms.txt``.
     """
     problems: list[str] = []
     text: dict[str, str] = {}
+    home: Path | None = None
     for name in ROOT_FILES:
         try:
             text[name] = (site / name).read_text(encoding="utf-8")
@@ -2330,6 +2382,8 @@ def root_problems(root: Path, site: Path, latest: Path | None = None) -> list[st
                 continue
             if not end.startswith("https://") and served(site, end) is None:
                 problems.append(f"_redirects: {url} leads to {end}, no page")
+            if url == f"{BASE_PATH}/latest/":
+                home = served(site, end)
     if "versions.json" in text:
         urls: list[str] = []
         try:
@@ -2351,6 +2405,9 @@ def root_problems(root: Path, site: Path, latest: Path | None = None) -> list[st
         page.feed(escape(text["llms.txt"]))
         page.close()
         problems += _root_site_problems(root, page, "llms.txt")
+    if "sitemap.xml" in text:
+        newest = None if home is None else home.parent
+        problems += _sitemap_problems(text["sitemap.xml"], site, newest)
     if "404.html" in text:
         pages: dict[str, _Page] = {}
         problems += _file_problems(
@@ -2366,6 +2423,41 @@ def root_problems(root: Path, site: Path, latest: Path | None = None) -> list[st
             elif asset(site, href) is None:
                 problems.append(f"404.html: links to {href}, no page")
     return problems
+
+
+def _sitemap_problems(text: str, site: Path, newest: Path | None) -> Iterator[str]:
+    """What is wrong with ``sitemap.xml``.
+
+    ``newest`` is the directory of the release ``latest`` leads to. When it
+    leads to no page, ``root_problems`` has said so, and the sitemap is not
+    compared with that release's pages.
+    """
+    try:
+        # The file this script has just written, not one from outside.
+        tree = ET.fromstring(text)  # noqa: S314
+    except ET.ParseError as error:
+        yield f"sitemap.xml: cannot be read: {error}"
+        return
+    name = f"{{{SITEMAP_NAMESPACE}}}"
+    links = [loc.text or "" for loc in tree.iterfind(f"{name}url/{name}loc")]
+    if newest is None:
+        pages = None
+    else:
+        base = f"{SITE_URL}{newest.relative_to(site).as_posix()}/"
+        pages = [base + path for path in indexed_pages(newest)]
+        if not links:
+            yield "sitemap.xml: lists no page"
+            return
+    for link in links:
+        path = BASE_PATH + "/" + urllib.parse.unquote(link.removeprefix(SITE_URL))
+        if not link.startswith(SITE_URL) or asset(site, path) is None:
+            yield f"sitemap.xml: lists {link}, no page"
+        elif pages is not None and link not in pages:
+            said = "not a page of the newest release to index"
+            yield f"sitemap.xml: lists {link}, {said}"
+    for link in pages or []:
+        if link not in links:
+            yield f"sitemap.xml: leaves out {link}"
 
 
 def _root_site_problems(root: Path, page: _Page, rel: str) -> list[str]:
@@ -2452,7 +2544,8 @@ def publish(
     if not releases:
         return Result(site, problems)
     # A newest release that failed to build has no pages: its failure is
-    # reported once, not again as each page of llms.txt.
+    # reported once, not again as each page of llms.txt or as a sitemap
+    # that lists none.
     for name, text in root_files(
         root, releases, built[0][1] or out / "no-site"
     ).items():
