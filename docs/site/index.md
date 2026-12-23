@@ -20,7 +20,7 @@ Neolith lets a Django app run inside a shared process or as its own service with
 - **One app alone** (spec 05). `neolith run <app>` boots apps from their declarations and serves them, and `neolith migrate <app>` applies each app's migrations to its own database.
 - **The boundary check** (ADR 0030). `neolith check`, or `manage.py checkapps`, reports before deployment what the hosted apps do across an app boundary, such as a relation to another app's model.
 
-The [changelog](project/changelog.md) lists every change, and the [roadmap](project/roadmap.md) lists the steps to 0.1.
+The [changelog](project/changelog.md) lists every change, and the [roadmap](project/roadmap.md) gives the content of 0.2.0, a proposed order for what follows it and, as history, the steps to 0.1.
 
 ## Where to read next
 
