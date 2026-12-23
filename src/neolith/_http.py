@@ -65,6 +65,9 @@ LOG_LIMIT = 200  # characters of a failure's text kept for the log
 # Bytes after a response's header section, chunk framing included, that the
 # client reads when its caller gives no other limit (ADR 0039 Decision 1).
 BODY_LIMIT = 4194304
+# Resolutions of one origin's name running at once, those no call waits on any
+# more included (ADR 0039 Decision 5).
+RESOLUTION_LIMIT = 4
 _KEEPALIVE = (("TCP_KEEPIDLE", 60), ("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 6))
 _CHUNK = 65536  # bytes asked of one recv_into
 # Bytes given to one send over TLS: one record's plaintext at most, so a send
@@ -305,7 +308,10 @@ def _readable(sock: socket.socket) -> bool:
 
 @final
 class _Lookup:
-    """One resolution of an origin's name in flight, which callers share."""
+    """What callers wait on together for the addresses of an origin's name.
+
+    It is one resolution in flight, or the first of several to end.
+    """
 
     __slots__ = ("done", "error", "result", "waiting")
 
@@ -324,12 +330,14 @@ _SETUPS: "weakref.WeakSet[Pools]" = weakref.WeakSet()
 
 @final
 class Pool:
-    """The idle connections to one provider origin, and its resolution in flight.
+    """The idle connections to one provider origin, and its resolutions in flight.
 
     It holds at most ``IDLE_LIMIT`` idle connections, reuses the newest first
     and drops one idle for more than ``IDLE_EXPIRY`` seconds or that has
-    something to read. A call never waits for a slot. In a forked child, and
-    in any other process than the one that built it, it starts empty.
+    something to read. A call never waits for a connection's slot. At most
+    ``RESOLUTION_LIMIT`` resolutions of the origin's name run at a time. In a
+    forked child, and in any other process than the one that built it, it
+    starts empty.
     """
 
     def __init__(
@@ -354,7 +362,11 @@ class Pool:
         self._opener: Opener = opener if opener is not None else self._connect
         self._lock = threading.Lock()
         self._idle: list[tuple[_Connection, float]] = []
+        # The resolution calls wait on, every one still running, and what the
+        # calls that came at the limit wait on: the first of those to end.
         self._lookup: _Lookup | None = None
+        self._running: set[_Lookup] = set()
+        self._first: _Lookup | None = None
         self._pid = os.getpid()
         self._closed = False
         _POOLS.add(self)
@@ -363,7 +375,8 @@ class Pool:
         """Forget every connection and resolution: this is another process."""
         self._lock = threading.Lock()
         idle, self._idle = self._idle, []
-        self._lookup = None
+        self._lookup = self._first = None
+        self._running = set()
         self._pid = os.getpid()
         for connection, _ in idle:
             connection.close()
@@ -411,46 +424,70 @@ class Pool:
     def _resolve(self, until: float, stop: Callable[[], NoReturn]) -> _Lookup:
         """Resolve the origin's name in a thread, waiting at most ``until``.
 
-        The last caller to stop waiting on a resolution that has not ended
-        forgets it, so the next call starts its own rather than wait on one
-        that may never end, unlike Go's ``ForgetUnshared``, which forgets only
-        a lookup no other call joined. The forgotten thread ends on its own;
-        its result is not used.
+        While fewer than ``RESOLUTION_LIMIT`` resolutions of the name run, the
+        call joins the one that calls are waiting on, or starts one, and takes
+        its result, a failure included. The last caller to stop waiting on a
+        resolution that has not ended forgets it, so the next call starts its
+        own rather than wait on one that may never end.
+
+        A forgotten resolution runs to its end and counts until then. While
+        ``RESOLUTION_LIMIT`` run, the call starts none and joins none: it waits
+        for the first of them to end and takes the addresses that one found.
+        When that one failed, the call chooses again with the time it has left
+        (ADR 0039 Decision 5).
         """
-        with self._lock:
-            lookup = self._lookup
-            if lookup is None:
-                lookup = self._lookup = _Lookup()
-                try:
-                    threading.Thread(
-                        target=self._run_lookup,
-                        args=(lookup,),
-                        name="neolith-resolve",
-                        daemon=True,
-                    ).start()
-                except BaseException as error:
-                    self._lookup = None
-                    if isinstance(error, RuntimeError):
-                        raise _Unreachable("its name did not resolve", error) from None
-                    raise
-            lookup.waiting += 1
-        left = until - _now()
-        try:
-            ended = left > 0 and lookup.done.wait(left)
-        finally:
+        while until - _now() > 0:
             with self._lock:
-                lookup.waiting -= 1
-                if (
-                    not lookup.done.is_set()
-                    and not lookup.waiting
-                    and self._lookup is lookup
-                ):
-                    self._lookup = None
-        if not ended:
-            stop()
+                full = len(self._running) >= RESOLUTION_LIMIT
+                if full:
+                    lookup = self._first = self._first or _Lookup()
+                else:
+                    lookup = self._lookup or self._start_lookup()
+                lookup.waiting += 1
+            left = until - _now()
+            try:
+                ended = left > 0 and lookup.done.wait(left)
+            finally:
+                with self._lock:
+                    lookup.waiting -= 1
+                    if (
+                        not lookup.done.is_set()
+                        and not lookup.waiting
+                        and self._lookup is lookup
+                    ):
+                        self._lookup = None
+            if not ended:
+                break
+            if lookup.result or not full:
+                return lookup
+        stop()
+
+    def _start_lookup(self) -> _Lookup:
+        """Start a resolution for calls to wait on; the caller holds the lock."""
+        lookup = _Lookup()
+        try:
+            self._lookup = lookup
+            self._running.add(lookup)
+            threading.Thread(
+                target=self._run_lookup,
+                args=(lookup,),
+                name="neolith-resolve",
+                daemon=True,
+            ).start()
+        except BaseException as error:
+            self._lookup = None
+            self._running.discard(lookup)
+            if isinstance(error, RuntimeError):
+                raise _Unreachable("its name did not resolve", error) from None
+            raise
         return lookup
 
     def _run_lookup(self, lookup: _Lookup) -> None:
+        with self._lock:
+            # An interrupt can end the start of a thread that runs all the
+            # same: its resolution is not counted, so it must not begin.
+            if lookup not in self._running:
+                return
         try:
             found = _getaddrinfo(
                 self.origin.host, self.origin.port, 0, socket.SOCK_STREAM
@@ -459,10 +496,19 @@ class Pool:
         except Exception as error:
             lookup.error = error
         finally:
+            first = None
             with self._lock:
                 if self._lookup is lookup:
                     self._lookup = None
+                if lookup in self._running:
+                    self._running.remove(lookup)
+                    first, self._first = self._first, None
+            # An interrupt in Event.wait can leave the event's own lock held,
+            # and set() then never returns: not while the pool's lock is held.
             lookup.done.set()
+            if first is not None:
+                first.result = lookup.result
+                first.done.set()
 
     def _connect(self, until: float) -> socket.socket:
         """Resolve the name and try each address, by ``until`` at the latest."""
