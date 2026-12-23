@@ -656,7 +656,15 @@ def test_a_call_from_an_app_with_no_signing_key_is_refused_unsent() -> None:
 
 
 @pytest.mark.spec("TRN-3", "TRN-4", "TRN-64")
-def test_a_provider_that_holds_the_call_past_its_deadline_gives_timeout() -> None:
+def test_a_provider_that_holds_the_call_past_its_deadline_gives_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Held still, so the call's time is its wait for the answer, not the way
+    # there; the client's wait is real, 0.2 seconds of it.
+    clock = _Clock()
+    monkeypatch.setattr(_context, "now", clock)
+    monkeypatch.setattr(_http, "_now", clock)
+
     def hold(sock: socket.socket) -> None:
         read_request(sock)
         sock.recv(1)  # until the client closes its end

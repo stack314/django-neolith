@@ -16,8 +16,9 @@ import ssl
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Iterator, Sequence
-from types import TracebackType
+import time
+from collections.abc import Buffer, Callable, Iterator, Sequence
+from types import SimpleNamespace, TracebackType
 from typing import Any
 
 import pytest
@@ -45,6 +46,8 @@ from tests.http_peer import (
     OK,
     TARGET,
     TOKEN,
+    Clock,
+    HeldResolver,
     Provider,
     Script,
     answer,
@@ -808,10 +811,14 @@ def test_the_client_takes_at_most_the_limit_and_128_kib_and_closes(
     ids=["a declared length", "a chunk", "to the end of the connection"],
 )
 def test_a_deadline_before_the_limit_is_passed_is_a_timeout(
-    provide: Callable[..., tuple[Pool, Provider]], sent: bytes
+    provide: Callable[..., tuple[Pool, Provider]],
+    monkeypatch: pytest.MonkeyPatch,
+    sent: bytes,
 ) -> None:
+    clock = Clock()
+    monkeypatch.setattr(_http, "_now", clock)
     pool, _ = provide(answer_and_wait(sent))
-    error = fails(pool, deadline=now() + 0.2, limit=LIMIT)
+    error = fails(pool, deadline=clock.at + 0.2, limit=LIMIT)
     assert (error.kind, error.message, error.phase) == ("timeout", _LATE, "reading")
 
 
@@ -910,42 +917,37 @@ def test_bytes_past_the_response_keep_the_connection_out_of_the_pool(
     assert provider.opened == 2
 
 
-# The deadline in every phase (TRN-64)
+# The deadline in every phase (TRN-64). Its time starts when the call reaches
+# the phase under test: from the call's start, a busy machine could use it up in
+# an earlier phase (T3). Where the wait is real, the deadline is under a second
+# and the peer holds for ten, so a bound of five tells the two apart.
 
 
 @pytest.fixture
-def held_resolver(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
+def held_resolver(monkeypatch: pytest.MonkeyPatch) -> Iterator[HeldResolver]:
     """A resolver that answers only when the test ends."""
-    release = threading.Event()
-    asked: list[str] = []
-
-    def resolve(host: str, *args: object) -> list[object]:
-        asked.append(host)
-        release.wait(10)
-        raise socket.gaierror("released")
-
-    monkeypatch.setattr(_http, "_getaddrinfo", resolve)
-    yield asked
-    release.set()
+    resolver = HeldResolver(monkeypatch)
+    yield resolver
+    resolver.release()
 
 
 @pytest.mark.spec("TRN-64")
-def test_the_deadline_bounds_name_resolution(held_resolver: list[str]) -> None:
+def test_the_deadline_bounds_name_resolution(held_resolver: HeldResolver) -> None:
     pool = Pool(Origin.parse("http://inventory.test"))
-    started = now()
+    started = held_resolver.clock.at
     error = fails(pool, deadline=started + 0.2)
     assert (error.kind, error.message, error.phase) == (
         "timeout",
         _NOT_SENT,
         "before writing",
     )
-    assert now() - started < 1
-    assert held_resolver == ["inventory.test"]
+    assert held_resolver.clock.at == started + 0.2
+    assert held_resolver.asked == ["inventory.test"]
 
 
 @pytest.mark.spec("TRN-64")
 def test_the_connect_cap_bounds_a_call_with_no_deadline(
-    held_resolver: list[str], monkeypatch: pytest.MonkeyPatch
+    held_resolver: HeldResolver, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(_http, "CONNECT_CAP", 0.2)
     error = fails(Pool(Origin.parse("http://inventory.test")))
@@ -958,10 +960,11 @@ def test_the_connect_cap_bounds_a_call_with_no_deadline(
 
 @pytest.mark.spec("TRN-64")
 def test_the_earlier_of_the_cap_and_the_deadline_decides_the_kind(
-    held_resolver: list[str], monkeypatch: pytest.MonkeyPatch
+    held_resolver: HeldResolver, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(_http, "CONNECT_CAP", 0.2)
-    error = fails(Pool(Origin.parse("http://inventory.test")), deadline=now() + 5)
+    pool = Pool(Origin.parse("http://inventory.test"))
+    error = fails(pool, deadline=held_resolver.clock.at + 5)
     assert error.kind == "unavailable"
 
 
@@ -984,7 +987,7 @@ def test_the_deadline_bounds_connecting(unaccepting: tuple[str, int]) -> None:
     started = now()
     error = fails(pool, deadline=started + 0.3)
     assert (error.kind, error.message) == ("timeout", _NOT_SENT)
-    assert now() - started < 1
+    assert now() - started < 5
 
 
 @pytest.mark.spec("TRN-64")
@@ -999,23 +1002,28 @@ def test_the_deadline_bounds_the_tls_handshake(
         _NOT_SENT,
         "before writing",
     )
-    assert now() - started < 1
+    assert now() - started < 5
 
 
 @pytest.mark.spec("TRN-64")
 def test_the_deadline_bounds_writing(
-    provide: Callable[..., tuple[Pool, Provider]],
+    provide: Callable[..., tuple[Pool, Provider]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    clock = Clock()
+    monkeypatch.setattr(_http, "_now", clock)
     pool, _ = provide(hold)
     started = now()
-    error = fails(pool, deadline=started + 0.3, body=b"[" + b"0," * 2_000_000 + b"0]")
+    error = fails(pool, deadline=clock.at + 0.3, body=b"[" + b"0," * 2_000_000 + b"0]")
     assert (error.kind, error.message, error.phase) == ("timeout", _LATE, "writing")
-    assert now() - started < 1
+    assert now() - started < 5
 
 
-def drip(head: bytes, drops: bytes) -> Script:
+def drip(head: bytes, drops: bytes, read: list[float]) -> Script:
+    """Send ``drops`` a byte at a time, and note when the request was read."""
+
     def script(sock: socket.socket) -> None:
         read_request(sock)
+        read.append(now())
         sock.sendall(head)
         wait = threading.Event()
         for byte in drops:
@@ -1032,36 +1040,24 @@ def drip(head: bytes, drops: bytes) -> Script:
     [
         (
             b"HTTP/1.1 200 OK\r\n",
-            b"X-Drip: " + b"a" * 40 + b"\r\nContent-Length: 0\r\n\r\n",
+            b"X-Drip: " + b"a" * 200 + b"\r\nContent-Length: 0\r\n\r\n",
         ),
-        (b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n", b"a" * 40),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\n", b"a" * 200),
     ],
     ids=["header", "body"],
 )
 def test_the_deadline_cuts_a_drip(
-    provide: Callable[..., tuple[Pool, Provider]], head: bytes, drops: bytes
+    provide: Callable[..., tuple[Pool, Provider]],
+    monkeypatch: pytest.MonkeyPatch,
+    head: bytes,
+    drops: bytes,
 ) -> None:
-    pool, _ = provide(drip(head, drops))
-    started = now()
-    error = fails(pool, deadline=started + 0.3)
+    read: list[float] = []
+    monkeypatch.setattr(_http, "_now", lambda: now() - read[0] if read else 0.0)
+    pool, _ = provide(drip(head, drops, read))
+    error = fails(pool, deadline=0.3)
     assert (error.kind, error.message, error.phase) == ("timeout", _LATE, "reading")
-    assert now() - started < 1
-
-
-class Clock:
-    """This host's clock, held still by the test.
-
-    It starts at a whole number of seconds: from the host's own reading, a
-    second added and then taken away can come back a rounding step over one
-    (255.6317825229074 + 1.0 - 255.6317825229074), and a test of a boundary
-    in time would pass or fail with the host's uptime.
-    """
-
-    def __init__(self) -> None:
-        self.at = 1000.0
-
-    def __call__(self) -> float:
-        return self.at
+    assert now() - read[0] < 5
 
 
 @pytest.mark.spec("TRN-64")
@@ -1491,45 +1487,63 @@ def test_a_name_that_does_not_resolve_is_unavailable(
 
 
 def _two_addresses(
-    monkeypatch: pytest.MonkeyPatch, first: tuple[str, int], second: tuple[str, int]
-) -> None:
+    monkeypatch: pytest.MonkeyPatch, second: tuple[str, int]
+) -> tuple[Clock, list[float | None]]:
+    """A name with two addresses, of which the first never answers a connect.
+
+    That connect takes no real time: the clock moves by as long as it was to
+    last, and the list has each such wait.
+    """
+    first = ("192.0.2.1", 80)
+    clock = Clock()
+    waits: list[float | None] = []
+
+    class Unanswered(socket.socket):
+        def connect(self, address: tuple[Any, ...] | str | Buffer) -> None:
+            if address != first:
+                return super().connect(address)
+            wait = self.gettimeout()
+            waits.append(wait)
+            clock.at += wait or 0
+            raise TimeoutError
+
     def resolve(*args: object) -> list[object]:
         return [
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", first),
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", second),
         ]
 
+    sockets = SimpleNamespace(**{**vars(socket), "socket": Unanswered})
+    monkeypatch.setattr(_http, "socket", sockets)
+    monkeypatch.setattr(_http, "_now", clock)
     monkeypatch.setattr(_http, "_getaddrinfo", resolve)
+    return clock, waits
 
 
 @pytest.mark.spec("TRN-64")
 def test_each_address_gets_its_share_of_the_connect_phase(
     monkeypatch: pytest.MonkeyPatch,
-    unaccepting: tuple[str, int],
     server: Callable[[str], tuple[socket.socket, list[bytes]]],
 ) -> None:
     listener, seen = server("127.0.0.1")
-    _two_addresses(monkeypatch, unaccepting, listener.getsockname())
-    monkeypatch.setattr(_http, "PER_ADDRESS", 0.05)
-    started = now()
-    assert (
-        call(Pool(Origin.parse("http://inventory.test")), deadline=started + 1.0).status
-        == 200
-    )
-    assert now() - started >= 0.45
+    clock, waits = _two_addresses(monkeypatch, listener.getsockname())
+    pool = Pool(Origin.parse("http://inventory.test"))
+    assert call(pool, deadline=clock.at + 8).status == 200
+    assert waits == [4]
     assert len(seen) == 1
 
 
 @pytest.mark.spec("TRN-64")
 def test_the_share_is_at_least_the_floor(
     monkeypatch: pytest.MonkeyPatch,
-    unaccepting: tuple[str, int],
     server: Callable[[str], tuple[socket.socket, list[bytes]]],
 ) -> None:
     listener, seen = server("127.0.0.1")
-    _two_addresses(monkeypatch, unaccepting, listener.getsockname())
-    error = fails(Pool(Origin.parse("http://inventory.test")), deadline=now() + 0.4)
+    clock, waits = _two_addresses(monkeypatch, listener.getsockname())
+    pool = Pool(Origin.parse("http://inventory.test"))
+    error = fails(pool, deadline=clock.at + _http.PER_ADDRESS)
     assert (error.kind, error.message) == ("timeout", _NOT_SENT)
+    assert waits == [_http.PER_ADDRESS]
     assert seen == []
 
 
@@ -1791,10 +1805,10 @@ def test_a_hostile_field_line_is_refused_in_linear_time(
     provide: Callable[..., tuple[Pool, Provider]], line: bytes
 ) -> None:
     pool, _ = provide(answer(b"HTTP/1.1 200 OK\r\n" + line + b"\r\n\r\n"))
-    started = now()
-    error = fails(pool, deadline=started + 5)
+    started = time.thread_time()  # this thread's own work, not its waits
+    error = fails(pool, deadline=now() + 30)
     assert error.message.endswith("did not answer in HTTP/1.1")
-    assert now() - started < 1
+    assert time.thread_time() - started < 1
 
 
 @pytest.mark.filterwarnings(
@@ -2003,35 +2017,37 @@ def test_a_client_error_leaves_no_frame_below_exchange(
 
 # A resolution that outlives its callers
 
+_LOOKUP = _http._Lookup
+
 
 @pytest.mark.spec("TRN-64")
 def test_a_resolution_every_caller_gave_up_on_is_forgotten(
+    held_resolver: HeldResolver,
     monkeypatch: pytest.MonkeyPatch,
     server: Callable[[str], tuple[socket.socket, list[bytes]]],
 ) -> None:
     listener, seen = server("127.0.0.1")
     address = listener.getsockname()
-    stuck = threading.Event()
-    asked: list[int] = []
+    asked: list[str] = []
 
     def resolve(host: str, *args: object) -> list[object]:
-        asked.append(1)
-        if len(asked) == 1:
-            stuck.wait(10)
-            raise socket.gaierror("released")
+        asked.append(host)
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", address)]
 
-    monkeypatch.setattr(_http, "_getaddrinfo", resolve)
     pool = Pool(Origin.parse("http://inventory.test"))
     try:
-        error = fails(pool, deadline=now() + 0.2)
+        error = fails(pool, deadline=held_resolver.clock.at + 0.2)
         assert (error.kind, error.message) == ("timeout", _NOT_SENT)
         assert pool._lookup is None
-        assert call(pool, deadline=now() + 5) == Response(200, b"{}")
-        assert asked == [1, 1]
+        # The first resolution is still held; the next call starts its own.
+        with monkeypatch.context() as answering:
+            answering.setattr(_http, "_getaddrinfo", resolve)
+            answering.setattr(_http, "_Lookup", _LOOKUP)
+            found = call(pool, deadline=held_resolver.clock.at + 30)
+        assert found == Response(200, b"{}")
+        assert held_resolver.asked == asked == ["inventory.test"]
         assert len(seen) == 1
     finally:
-        stuck.set()
         pool.close()
 
 
