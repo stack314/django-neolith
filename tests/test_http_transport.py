@@ -48,6 +48,7 @@ from neolith._context import Sent
 from neolith._contracts import Action
 from neolith._crossing import Receiver
 from neolith._http_transport import HTTPTransport, origin_problem, over_http
+from tests import loopback
 from tests.declaration_contracts import Level, Sku
 from tests.http_peer import Provider, Script, read_request
 from tests.small_stack import on_a_small_stack
@@ -488,25 +489,22 @@ def test_a_provider_that_holds_the_call_past_its_deadline_gives_timeout() -> Non
 def test_an_unreachable_provider_gives_unavailable_logged_once(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    # A port that was just free on the loopback address: nothing listens.
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    origin = f"http://127.0.0.1:{port}"
-    pools = _http.Pools()
-    transport = HTTPTransport(
-        Desk, pools.pool(_http.Origin.parse(origin)), _callers("shop")
-    )
-    connector: Any = Connector(Desk, transport)
-    try:
-        with (
-            _root(),
-            caplog.at_level(logging.WARNING, "neolith"),
-            pytest.raises(ContractError) as raised,
-        ):
-            connector.ask(Ask(), timeout=5)
-    finally:
-        pools.close()
+    with loopback.refusing() as port:
+        origin = f"http://127.0.0.1:{port}"
+        pools = _http.Pools()
+        transport = HTTPTransport(
+            Desk, pools.pool(_http.Origin.parse(origin)), _callers("shop")
+        )
+        connector: Any = Connector(Desk, transport)
+        try:
+            with (
+                _root(),
+                caplog.at_level(logging.WARNING, "neolith"),
+                pytest.raises(ContractError) as raised,
+            ):
+                connector.ask(Ask(), timeout=5)
+        finally:
+            pools.close()
     assert raised.value.kind == "unavailable"
     assert raised.value.message.startswith(
         f"the provider at {origin} could not be reached"

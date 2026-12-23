@@ -34,6 +34,7 @@ from pydantic_core import SchemaSerializer
 
 from neolith import Contract, ContractDefinitionError, action, contract
 from neolith._crossing import check_request, codec
+from tests.ids import shown
 from tests.strategies import admitted_by
 from tests.test_contract_round_trip import (
     _FORMAT_CHECKER,
@@ -314,7 +315,7 @@ def test_a_record_that_pydantic_core_would_reuse_otherwise_is_refused(
 @pytest.mark.spec("TRN-10", "TRN-12")
 @pytest.mark.parametrize("nested", [False, True], ids=["request", "nested"])
 @pytest.mark.parametrize(
-    "replacement", [object(), Spoof(), WrapsAValidator(object())], ids=repr
+    "replacement", [object(), Spoof(), WrapsAValidator(object())], ids=shown
 )
 def test_a_stored_validator_pydantic_core_never_reuses_is_ignored(
     nested: bool, replacement: object

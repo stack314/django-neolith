@@ -117,8 +117,12 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install . --group test "Django~=${{ matrix.django }}.0"
+      # ADR 0043: a worker for each processor, each running whole files. A
+      # worker that dies fails the run and is not replaced.
       - name: Test (deprecation warnings are errors)
-        run: python -m pytest --spec-report=spec-report.json
+        run: >-
+          python -m pytest -n auto --dist loadfile --max-worker-restart=0
+          --spec-report=spec-report.json
       # ADR 0018: requirement IDs in spec/, and coverage from the tests that
       # passed in this run. Coverage is enforced per document, as listed in
       # tests/spec_trace.toml.

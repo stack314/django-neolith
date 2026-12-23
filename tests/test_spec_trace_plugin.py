@@ -538,3 +538,234 @@ def test_a_report_path_of_another_kind_is_refused(pytester: pytest.Pytester) -> 
     result = pytester.runpytest(*ARGS, "--spec-report=report.json")
     assert result.ret == pytest.ExitCode.USAGE_ERROR
     result.stderr.fnmatch_lines(["*--spec-report cannot write *: not a regular file*"])
+
+
+# A parallel run: the workers collect and run, one process writes the report
+# (ADR 0043)
+
+_EVERY_KIND = """
+import pytest
+
+@pytest.fixture
+def broken_teardown():
+    yield
+    raise RuntimeError
+
+@pytest.fixture
+def compared(request):
+    yield
+    value = {"in-process": "same", "http": "same"}
+    request.node.user_properties.append(("transport_outcomes", value))
+
+@pytest.mark.spec("CON-1", "CON-2")
+@pytest.mark.parametrize("n", range(6))
+def test_passes(n): pass
+
+@pytest.mark.spec("CON-1")
+def test_fails(): assert False
+
+@pytest.mark.spec("CON-1")
+def test_teardown_errors(broken_teardown): pass
+
+@pytest.mark.spec("CON-1")
+def test_skips_itself(): pytest.skip("later")
+
+@pytest.mark.spec("CON-1")
+@pytest.mark.xfail(reason="known")
+def test_xfailed(): assert False
+
+@pytest.mark.spec("CON-1")
+@pytest.mark.xfail(reason="known")
+def test_xpassed(): pass
+
+@pytest.mark.spec("CON-3")
+@pytest.mark.conformance_case("a_case")
+def test_compared(compared): pass
+
+@pytest.mark.spec("NOPE-1")
+def test_dropped(): pass
+
+def test_cites_nothing(): pass
+"""
+
+
+def in_workers(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, *args: str
+) -> pytest.RunResult:
+    """Run the sample tests in two workers, over an earlier run's report."""
+    monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    # This test may itself run in a worker; the run it starts does not.
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    pytester.makeini(INI)
+    (pytester.path / "report.json").write_text("earlier")
+    return pytester.runpytest_subprocess(
+        *ARGS, "-n", "2", "--spec-report=report.json", *args
+    )
+
+
+@pytest.mark.parametrize("dist", ["load", "loadfile"])
+def test_a_parallel_run_writes_the_report_a_serial_run_writes(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, dist: str
+) -> None:
+    chosen = ("-k", "not dropped")
+    pytester.makepyfile(test_other=_EVERY_KIND)
+    serial = run(pytester, _EVERY_KIND, *chosen)
+    ended = in_workers(pytester, monkeypatch, "--dist", dist, *chosen)
+    assert ended.ret == pytest.ExitCode.TESTS_FAILED
+    report = json.loads((pytester.path / "report.json").read_text())
+    assert report["tests"] == serial
+    assert len(serial) == 2 * 13
+    assert set(outcomes(serial).values()) == {
+        "passed",
+        "failed",
+        "error",
+        "skipped",
+        "xfailed",
+        "xpassed",
+        "not run",
+    }
+
+
+@pytest.mark.parametrize("restarts", [(), ("--max-worker-restart=0",)])
+@pytest.mark.parametrize(
+    ("test", "conftest"),
+    [
+        ("import os\n    os._exit(3)", ""),
+        # It dies after its last test, when every test has passed: xdist
+        # alone does not fail such a run.
+        (
+            "pass",
+            "import os\n\n"
+            "def pytest_sessionfinish(session):\n"
+            "    if os.environ.get('PYTEST_XDIST_WORKER') == 'gw1':\n"
+            "        os._exit(3)\n",
+        ),
+    ],
+    ids=["in a test", "after its tests"],
+)
+def test_a_worker_that_dies_fails_the_run_and_leaves_the_report_empty(
+    pytester: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+    test: str,
+    conftest: str,
+    restarts: tuple[str, ...],
+) -> None:
+    pytester.makeconftest(conftest)
+    pytester.makepyfile(
+        "import pytest\n\n"
+        "@pytest.mark.spec('CON-1')\n"
+        "@pytest.mark.parametrize('n', range(6))\n"
+        "def test_passes(n): pass\n\n"
+        "@pytest.mark.spec('CON-1')\n"
+        f"def test_last():\n    {test}\n"
+    )
+    ended = in_workers(pytester, monkeypatch, *restarts)
+    assert ended.ret not in (pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED)
+    ended.stdout.fnmatch_lines(
+        ["ERROR: --spec-report: no record from worker gw*; the report is left empty"]
+    )
+    assert (pytester.path / "report.json").read_text() == ""
+
+
+def test_a_worker_leaves_the_report_to_the_controller(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The controller marks the file before each worker starts, after it has
+    # emptied it; the mark is still there when the worker's tests run.
+    pytester.makeconftest(
+        "from pathlib import Path\n\nimport pytest\n\n"
+        "@pytest.hookimpl(optionalhook=True)\n"
+        "def pytest_configure_node(node):\n"
+        "    report = Path('report.json')\n"
+        "    assert report.read_text() in ('', 'marked')\n"
+        "    report.write_text('marked')\n"
+    )
+    pytester.makepyfile(
+        "import pytest\nfrom pathlib import Path\n\n"
+        "@pytest.mark.parametrize('n', range(4))\n"
+        "def test_it(n): assert Path('report.json').read_text() == 'marked'\n"
+    )
+    in_workers(pytester, monkeypatch).assert_outcomes(passed=4)
+    assert json.loads((pytester.path / "report.json").read_text())["tests"] == {}
+
+
+def test_workers_that_record_different_requirements_leave_the_report_empty(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # xdist compares the names of the tests only.
+    pytester.makepyfile(
+        "import os\nimport pytest\n\n"
+        "worker = os.environ['PYTEST_XDIST_WORKER']\n\n"
+        "@pytest.mark.spec('CON-1' if worker == 'gw0' else 'CON-2')\n"
+        "@pytest.mark.parametrize('n', range(4))\n"
+        "def test_it(n): pass\n"
+    )
+    ended = in_workers(pytester, monkeypatch)
+    assert ended.ret == pytest.ExitCode.INTERNAL_ERROR
+    ended.stdout.fnmatch_lines(["*: the workers collected different tests; *"])
+    assert (pytester.path / "report.json").read_text() == ""
+
+
+def test_a_file_no_worker_can_collect_leaves_the_report_empty(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The workers agree on what is left, and run it.
+    pytester.makepyfile(
+        test_broken="import nowhere",
+        test_sound="""
+import pytest
+
+@pytest.mark.spec("CON-1")
+def test_it(): pass
+""",
+    )
+    ended = in_workers(pytester, monkeypatch)
+    ended.assert_outcomes(passed=1, errors=1)
+    assert ended.ret == pytest.ExitCode.TESTS_FAILED
+    ended.stdout.fnmatch_lines(["*: could not collect test_broken.py; *"])
+    assert (pytester.path / "report.json").read_text() == ""
+
+
+def test_a_run_of_each_test_in_each_worker_leaves_the_report_empty(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One outcome would hide the other: the test passes in one worker only.
+    pytester.makepyfile(
+        "import os\nimport pytest\n\n"
+        "@pytest.mark.spec('CON-1')\n"
+        "def test_it():\n"
+        "    if os.environ['PYTEST_XDIST_WORKER'] == 'gw0':\n"
+        "        pytest.skip('here')\n"
+    )
+    ended = in_workers(pytester, monkeypatch, "--dist", "each")
+    ended.assert_outcomes(passed=1, skipped=1)
+    assert ended.ret == pytest.ExitCode.INTERNAL_ERROR
+    ended.stdout.fnmatch_lines(["*: --dist each runs a test once in each worker; *"])
+    assert (pytester.path / "report.json").read_text() == ""
+
+
+def test_a_bad_marker_is_a_usage_error_in_a_parallel_run_too(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytester.makepyfile("""
+import pytest
+
+@pytest.mark.spec(1)
+def test_it(): pass
+""")
+    ended = in_workers(pytester, monkeypatch)
+    assert ended.ret == pytest.ExitCode.USAGE_ERROR
+    ended.stderr.fnmatch_lines(["*the spec marker takes one or more requirement IDs*"])
+    assert (pytester.path / "report.json").read_text() == ""
+
+
+def test_a_parallel_run_without_the_option_writes_no_report(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    pytester.makeini(INI)
+    pytester.makepyfile(_EVERY_KIND)
+    pytester.runpytest_subprocess(*ARGS, "-n", "2").assert_outcomes(
+        passed=10, failed=1, errors=1, skipped=1, xfailed=1, xpassed=1
+    )
+    assert not (pytester.path / "report.json").exists()

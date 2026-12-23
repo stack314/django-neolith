@@ -60,6 +60,7 @@ from neolith._forms import (
     fullmatch,
 )
 from neolith._portable import DATE_PATTERN, TIMESTAMP_PATTERN, encoding_problem
+from tests.ids import shown
 from tests.strategies import admitted_by
 
 SPEC = Path(__file__).resolve().parent.parent / "spec" / "01-contracts.md"
@@ -657,7 +658,7 @@ def test_each_form_reads_only_its_form_from_json(
         (Binary, bytearray(b"x")),
         (Binary, "not base64"),
     ],
-    ids=repr,
+    ids=shown,
 )
 def test_each_form_refuses_a_python_value_outside_it(
     annotation: object, value: object
@@ -693,7 +694,7 @@ def test_each_form_takes_its_text_from_python(
         (Decimal128, Decimal("9" * 35)),
         (Binary, "_w=="),
     ],
-    ids=repr,
+    ids=shown,
 )
 def test_a_value_set_after_validation_outside_its_form_is_not_written(
     annotation: object, value: object

@@ -20,6 +20,17 @@ def _booted() -> None:
     testing.boot()
 
 
+@pytest.fixture(autouse=True, scope="session")
+def _collected_before_the_end() -> Iterator[None]:
+    """What the last tests left in reference cycles is collected while a test
+    can still fail for it. pytest collects once more after the session, and an
+    error there fails a serial run, but a worker of a parallel run has reported
+    its result by then (ADR 0043).
+    """
+    yield
+    gc.collect()
+
+
 @pytest.fixture(autouse=True)
 def _no_scope_left_open() -> Iterator[None]:
     """Every scope a test opens is closed when it ends.

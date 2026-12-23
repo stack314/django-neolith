@@ -15,6 +15,7 @@ on time (T3).
 tests run what it lists, and the guide's commands must be among them.
 """
 
+import contextlib
 import hashlib
 import json
 import re
@@ -30,7 +31,7 @@ from pathlib import Path
 import pytest
 from markdown_it import MarkdownIt
 
-from tests import serving
+from tests import loopback, serving
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 GUIDE = EXAMPLES / "README.md"
@@ -178,7 +179,8 @@ def test_one_app_code_attached_and_detached(tmp_path: Path) -> None:
         detached_replies = requests(lending)
         # The guide's last claim: with catalog stopped, hold is unavailable.
         catalog.stop()
-        stopped = lending.request("POST", f"/holds/{ISBN}")
+        with loopback.refusing(port):
+            stopped = lending.request("POST", f"/holds/{ISBN}")
         lending.stop()
     finally:
         for host in hosts:
@@ -359,6 +361,7 @@ def test_both_at_once_moves_only_an_idempotent_call(tmp_path: Path) -> None:
         host.serving()
         return host
 
+    gone = contextlib.ExitStack()  # keeps A's port once A has stopped
     try:
         # One database for A and B, migrated once before either starts.
         runs.once(*BOTH[0], data)
@@ -384,6 +387,7 @@ def test_both_at_once_moves_only_an_idempotent_call(tmp_path: Path) -> None:
 
         # With A stopped, find moves to B, and B shows A's hold: one database.
         a.stop()
+        gone.enter_context(loopback.refusing(a.port))
         first = c
         status, body = c.request("GET", f"/titles/{ISBN}")
         assert (status, json.loads(body)["copies_free"]) == (200, 0)
@@ -430,6 +434,7 @@ def test_both_at_once_moves_only_an_idempotent_call(tmp_path: Path) -> None:
         assert _count(b, "POST /catalog/v1/hold") == 1, b.printed()
         assert _count(b, "POST /catalog/v1/find") == 3, b.printed()
     finally:
+        gone.close()
         for host in hosts:
             host.close()
 

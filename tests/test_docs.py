@@ -2780,12 +2780,10 @@ def test_publish_reports_an_llms_page_the_development_build_lacks(
 def test_publish_gives_each_series_its_own_constraints_and_main_none(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # A copy of the repository is the root, so that the constraints are read
-    # from it and not from this checkout.
-    root = tmp_path / "root"
-    shutil.copytree(
-        ROOT, root, ignore=shutil.ignore_patterns(".git", "build", ".venv", "*.pyc")
-    )
+    # A copy is the root, so that the constraints are read from it and not
+    # from this checkout. Only the files publishing reads: a tool may write
+    # its cache in the checkout while the whole of it is copied.
+    root = _copy_root(tmp_path)
     constraints = root / docs.CONSTRAINTS
     constraints.mkdir(parents=True)
     (constraints / "0.1.txt").write_text("sphinx<9\n", encoding="utf-8")

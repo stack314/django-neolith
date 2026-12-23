@@ -39,6 +39,7 @@ from neolith import (
 )
 from neolith._contracts import is_received, mark_received
 from neolith._portable import json_value_problem
+from tests.ids import shown
 
 STANDARD_KINDS = [
     "invalid_argument",
@@ -722,7 +723,7 @@ def test_detail_fields_use_the_portable_forms(annotation: object) -> None:
 
 @pytest.mark.spec("CON-24")
 @pytest.mark.parametrize(
-    "annotation", [Decimal128, list[Decimal128], Decimal128 | None], ids=repr
+    "annotation", [Decimal128, list[Decimal128], Decimal128 | None], ids=shown
 )
 def test_decimal_in_a_detail_record_is_accepted(annotation: object) -> None:
     detail = type("Money", (BaseModel,), {"__annotations__": {"amount": annotation}})

@@ -1079,11 +1079,8 @@ def test_a_connection_has_nodelay_and_keepalive(
 
 
 def test_a_refused_port_is_unavailable() -> None:
-    probe = socket.socket()
-    probe.bind(("127.0.0.1", 0))
-    port = probe.getsockname()[1]
-    probe.close()
-    error = fails(Pool(Origin.parse(f"http://127.0.0.1:{port}")))
+    with loopback.refusing() as port:
+        error = fails(Pool(Origin.parse(f"http://127.0.0.1:{port}")))
     assert (error.kind, error.message) == (
         "unavailable",
         f"the provider at http://127.0.0.1:{port} could not be reached: "

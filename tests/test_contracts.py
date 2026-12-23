@@ -75,6 +75,7 @@ from neolith import (
     contract,
     implements,
 )
+from tests.ids import shown
 
 # The descriptions of an integer and a number, with the range each form has on
 # the wire (spec 01, ADR 0019).
@@ -467,7 +468,7 @@ def test_action_is_synchronous() -> None:
         Node,
         Quantity,
     ],
-    ids=repr,
+    ids=shown,
 )
 def test_portable_forms_are_accepted(annotation: object) -> None:
     declare_with_field(annotation)

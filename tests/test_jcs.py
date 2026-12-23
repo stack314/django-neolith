@@ -18,6 +18,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from neolith._jcs import _quick, canonical, canonical_text
+from tests.ids import shown
 
 # Deterministic, as every test is (CONTRIBUTING T3): the same examples on each
 # run, and no time limit that a busy machine could miss.
@@ -108,7 +109,7 @@ def test_an_integer_is_written_as_the_double_it_is() -> None:
         {"a": {1, 2}},
         object(),
     ],
-    ids=repr,
+    ids=shown,
 )
 def test_a_value_that_is_not_i_json_is_refused(value: object) -> None:
     with pytest.raises(ValueError, match=r"."):

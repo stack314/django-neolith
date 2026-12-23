@@ -795,7 +795,7 @@ def test_a_request_in_flight_finishes_and_nothing_new_is_served(
     host.wait_for("neolith: draining: ")
     # No new connection, and the idle one is closed, so a request sent on
     # it is not served.
-    with pytest.raises(ConnectionRefusedError):
+    with loopback.refusing(port), pytest.raises(ConnectionRefusedError):
         connect(port)
     assert closed_by_server(idle)
     with contextlib.suppress(OSError):
