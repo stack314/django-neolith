@@ -4,6 +4,8 @@ on:
   push:
     branches: [main, "release/**"]
   pull_request:
+  # The scheduled workflow (scheduled.yml) runs these jobs too.
+  workflow_call:
 
 # Least privilege: nothing by default, read-only checkout per job.
 permissions: {}

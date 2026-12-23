@@ -148,12 +148,17 @@ def _hash_checked(install: str) -> bool:
     return len(words) == len(set(words)) and set(words) in (project, project | {"-e"})
 
 
+def _job_scripts(name: str, job: str) -> list[str]:
+    """The run script of each step of a job of a workflow."""
+    workflow = yaml.safe_load(
+        (REPO / ".github" / "workflows" / name).read_text(encoding="utf-8")
+    )
+    return [step.get("run", "") for step in workflow["jobs"][job]["steps"]]
+
+
 def _lint_job_scripts() -> list[str]:
     """The run script of each step of the CI lint job."""
-    workflow = yaml.safe_load(
-        (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    )
-    return [step.get("run", "") for step in workflow["jobs"]["lint"]["steps"]]
+    return _job_scripts("ci.yml", "lint")
 
 
 def _lint_job_installs() -> list[str]:
@@ -161,7 +166,9 @@ def _lint_job_installs() -> list[str]:
     return [i for script in _lint_job_scripts() for i in _installs(script)]
 
 
-@pytest.mark.parametrize("name", ["docs.txt", "build-tools.txt", "lint.txt"])
+@pytest.mark.parametrize(
+    "name", ["docs.txt", "build-tools.txt", "lint.txt", "audit.txt"]
+)
 def test_every_locked_package_is_pinned_and_hashed(name: str) -> None:
     versions, unhashed = _locked(LOCKS / name)
     assert versions
@@ -259,6 +266,31 @@ def test_the_lint_job_installs_with_pip_install_alone() -> None:
                 continue
             for match in INSTALLER.finditer(line):
                 assert PIP_INSTALL.match(line, match.start()), line
+
+
+def test_the_audit_lock_is_the_audit_group_and_what_it_needs() -> None:
+    """A change to the audit group without ``scripts/lock.sh`` fails here, and
+    so does a locked package that nothing in the group needs."""
+    group = _pyproject()["dependency-groups"]["audit"]
+    versions, _ = _locked(LOCKS / "audit.txt", LINT_ENV)
+    assert _satisfied(_required(group, LINT_ENV), versions) == []
+    roots = {_name(text) for text in group}
+    locked, _ = _locked(LOCKS / "audit.txt")
+    for entry in _entries(LOCKS / "audit.txt"):
+        name = _name(entry[0].rstrip(" \\"))
+        packages = [s for s in _via(entry) if not ROOT_SOURCE.match(s)]
+        assert set(packages) <= set(locked), f"{name}: {packages}"
+        assert packages or name in roots, f"{name} is locked and nothing requires it"
+
+
+def test_the_scheduled_audit_installs_its_tool_from_the_audit_lock() -> None:
+    """The one other install is the package itself with its dependencies from
+    the index, which is what the job audits."""
+    scripts = _job_scripts("scheduled.yml", "audit")
+    assert [i for script in scripts for i in _installs(script)] == [
+        "pip install --require-hashes -r .github/locks/audit.txt",
+        "pip install .",
+    ]
 
 
 def test_the_build_lock_has_the_tools_and_a_backend_pyproject_accepts() -> None:
