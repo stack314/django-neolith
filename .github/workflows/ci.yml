@@ -118,7 +118,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install . --group test "Django~=${{ matrix.django }}.0"
       # ADR 0043: a worker for each processor, each running whole files. A
-      # worker that dies fails the run and is not replaced.
+      # worker that dies is not replaced.
       - name: Test (deprecation warnings are errors)
         run: >-
           python -m pytest -n auto --dist loadfile --max-worker-restart=0
