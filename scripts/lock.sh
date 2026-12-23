@@ -32,6 +32,9 @@ compile .github/locks/docs.txt pyproject.toml .github/locks/docs.in --group docs
 # checks for (python_version in pyproject.toml).
 compile .github/locks/lint.txt pyproject.toml .github/locks/lint.in \
     --group lint --group test --python-version 3.12
+# The audit tool of the scheduled workflow: the audit group alone, without the
+# project's own dependencies, which that workflow installs fresh.
+compile .github/locks/audit.txt --group audit --python-version 3.12
 # The build tools, on the oldest Python CI and the release use.
 compile .github/locks/build-tools.txt .github/locks/build-tools.in \
     --python-version 3.12

@@ -1,0 +1,68 @@
+name: Scheduled run
+
+# The test matrix installs from version ranges, so a new release within them
+# can break the suite with no change here, and an advisory can be published
+# against a version a fresh install picks. This run finds both without waiting
+# for the next pull request. A new Django series is audited here, and tested
+# once the matrix names it.
+#
+# GitHub runs a schedule on the default branch only. When a scheduled run
+# fails, GitHub notifies the account that last changed the cron line below or,
+# if the workflow was disabled since, the one that enabled it again.
+on:
+  schedule:
+    # Mondays, off the full hour, when GitHub delays or drops scheduled runs.
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+  # A change to this workflow or to its tool is tried before it merges: a
+  # manual run needs the file on the default branch first.
+  pull_request:
+    paths:
+      - .github/workflows/scheduled.yml
+      - .github/locks/audit.txt
+
+# Least privilege: nothing by default, read-only checkout per job.
+permissions: {}
+
+jobs:
+  ci:
+    name: CI
+    permissions:
+      contents: read
+    uses: $/.github/workflows/ci.yml
+
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install the audit tool, pinned by version and hash
+        run: |
+          python -m venv "$RUNNER_TEMP/audit"
+          "$RUNNER_TEMP/audit/bin/python" -m pip install --require-hashes -r .github/locks/audit.txt
+      # What an adopter gets today: the package and its runtime dependencies,
+      # at the newest versions pip picks, in a venv of their own. The oldest
+      # Django that pyproject.toml accepts is not audited: ADR 0012 supports a
+      # series, and the patch release is the adopter's pin.
+      - name: Install the package fresh
+        run: |
+          python -m venv "$RUNNER_TEMP/fresh"
+          "$RUNNER_TEMP/fresh/bin/python" -m pip install .
+          "$RUNNER_TEMP/fresh/bin/python" -m pip freeze --exclude django-neolith > "$RUNNER_TEMP/fresh.txt"
+          cat "$RUNNER_TEMP/fresh.txt"
+      # The list is complete and pinned, so nothing is resolved again.
+      # --strict: a package that cannot be looked up fails the run.
+      - name: No known vulnerability in what was installed
+        run: >-
+          "$RUNNER_TEMP/audit/bin/pip-audit" --strict --no-deps --disable-pip --desc
+          -r "$RUNNER_TEMP/fresh.txt"

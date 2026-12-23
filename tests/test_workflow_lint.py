@@ -253,7 +253,7 @@ def test_a_file_that_is_not_yaml_is_a_problem(tmp_path: Path) -> None:
     assert "YAML" in problems[0]
 
 
-@pytest.mark.parametrize("name", ["ci.yml", "release.yml"])
+@pytest.mark.parametrize("name", ["ci.yml", "release.yml", "scheduled.yml"])
 def test_todays_workflows_have_no_problems(name: str) -> None:
     assert workflow_lint.explicit_problems(REPO / ".github" / "workflows") == []
     assert (REPO / ".github" / "workflows" / name).is_file()
