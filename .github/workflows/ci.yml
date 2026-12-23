@@ -87,6 +87,11 @@ jobs:
 
   test:
     # ADR 0012: the floor and the newest supported pair, on x86-64 and arm64.
+    # Beside them, one leg on one architecture for the Django release between
+    # the two, on the newest Python that release supports.
+    # The floor pair also installs the oldest Pydantic that pyproject.toml
+    # admits; the other legs install the newest. The version is not part of the
+    # name, since the release branch requires the floor's checks by name.
     name: Python ${{ matrix.python }}, Django ${{ matrix.django }}, ${{ matrix.arch }}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 15
@@ -101,9 +106,14 @@ jobs:
           - pair: floor
             python: "3.12"
             django: "5.2"
+            pydantic: "==2.12.0"
           - pair: newest
             python: "3.15"
             django: "6.1"
+          - pair: between
+            arch: x86-64
+            python: "3.14"
+            django: "6.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -114,14 +124,14 @@ jobs:
       - name: Install the built package, not the source tree
         run: |
           python -m pip install --upgrade pip
-          python -m pip install . --group test "Django~=${{ matrix.django }}.0"
+          python -m pip install . --group test "Django~=${{ matrix.django }}.0" "pydantic${{ matrix.pydantic }}"
       - name: Test (deprecation warnings are errors)
         run: python -m pytest --spec-report=spec-report.json
       # ADR 0018: requirement IDs in spec/, and coverage from the tests that
       # passed in this run. Coverage is enforced per document, as listed in
       # tests/spec_trace.toml.
       # ADR 0032 Decision 9: the same command writes this leg's conformance
-      # run, which the release runbook attaches to the GitHub release.
+      # run, which the release procedure attaches to the GitHub release.
       - name: Spec trace
         run: >-
           python scripts/spec_trace.py --report spec-report.json
