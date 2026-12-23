@@ -510,6 +510,7 @@ _FIXTURE = '[{"model": "desk.note", "pk": 1, "fields": {"text": "loaded"}}]'
         (["showmigrations", "desk"], "[X] 0001_initial"),
         (["sqlflush"], 'DELETE FROM "desk_note"'),
         (["sqlmigrate", "desk", "0001"], 'CREATE TABLE "desk_note"'),
+        # SQLite has no sequence to reset: this holds only that the option is taken.
         (["sqlsequencereset", "desk"], ""),
     ],
     ids=lambda value: value[0] if isinstance(value, list) else "",
