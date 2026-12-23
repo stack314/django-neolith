@@ -1756,8 +1756,9 @@ def _published(tmp_path: Path) -> Path:
             target = site / version / rel / "index.html"
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text("<p>page</p>", encoding="utf-8")
-    newest = site / RELEASE.series
-    for name, text in docs.root_files(ROOT, RELEASES, newest).items():
+    files = docs.root_files(ROOT, RELEASES)
+    files["sitemap.xml"] = docs.sitemap_file(RELEASE, site / "0.1")
+    for name, text in files.items():
         (site / name).write_text(text, encoding="utf-8")
     return site
 
@@ -2090,6 +2091,7 @@ def test_the_sitemap_lists_the_pages_of_the_newest_release_to_index(
             ),
             "spec/conformance/reference.v1.openapi.json": "{}",
             "spec/notes.html": _page(head=""),
+            "spec/conformance/index.html/case.json": "{}",
         },
     )
     assert docs.sitemap_file(RELEASE, html) == _sitemap(
@@ -2134,6 +2136,11 @@ _NOT_TO_INDEX = ", not a page of the newest release to index"
             "sitemap.xml: lists http://docs.stack314.com/neolith/0.1/concepts/,"
             " no page",
             id="elsewhere",
+        ),
+        pytest.param(
+            _CONCEPTS + "<url><loc>0.1/spec/</loc></url>",
+            "sitemap.xml: lists 0.1/spec/, no page",
+            id="relative",
         ),
         pytest.param(
             _CONCEPTS + "<url><loc/></url>", "sitemap.xml: lists , no page", id="empty"
@@ -2194,6 +2201,29 @@ def test_a_sitemap_with_no_page_is_a_problem(tmp_path: Path, text: str) -> None:
     site = _published(tmp_path)
     (site / "sitemap.xml").write_text(text, encoding="utf-8")
     assert docs.root_problems(ROOT, site) == ["sitemap.xml: lists no page"]
+
+
+def test_the_sitemap_is_compared_with_the_release_versions_json_prefers(
+    tmp_path: Path,
+) -> None:
+    # Not with what latest leads to: a wrong rule there is no fault of the
+    # sitemap, and must not hide one.
+    site = _published(tmp_path)
+    redirects = site / "_redirects"
+    text = redirects.read_text(encoding="utf-8")
+    for target in ("https://example.com/", "/neolith/0.0/"):
+        wrong = text.replace("/latest/ /neolith/0.1/ 302", f"/latest/ {target} 302")
+        assert wrong != text
+        redirects.write_text(wrong, encoding="utf-8")
+        assert docs.root_problems(ROOT, site) == []
+    (site / "sitemap.xml").write_text(_sitemap(), encoding="utf-8")
+    assert docs.root_problems(ROOT, site) == ["sitemap.xml: lists no page"]
+    # versions.json must name that release, or nothing would be compared.
+    versions = site / "versions.json"
+    text = versions.read_text(encoding="utf-8")
+    versions.write_text(text.replace("preferred", "other"), encoding="utf-8")
+    (said,) = docs.root_problems(ROOT, site)
+    assert said.startswith("versions.json: cannot be read: ValueError")
 
 
 def test_the_404_page_is_noindex_with_the_footer_and_no_banner(
@@ -2969,14 +2999,11 @@ def test_publish_reports_a_dev_build_with_no_html_once_not_per_llms_page(
     assert "no HTML" in result.problems
     assert not [p for p in result.problems if p.startswith("llms.txt:")]
     # The newest release has no HTML either: its sitemap lists no page, and
-    # that latest leads to none is said for _redirects.
+    # that the release has none is said for versions.json.
     sitemap = (result.path / "sitemap.xml").read_text(encoding="utf-8")
     assert sitemap == _sitemap()
     assert not [p for p in result.problems if p.startswith("sitemap.xml:")]
-    assert (
-        "_redirects: /neolith/latest/ leads to /neolith/0.1/, no page"
-        in result.problems
-    )
+    assert "versions.json: /neolith/0.1/, no page" in result.problems
 
 
 def test_a_development_version_is_a_dev_one_or_one_publishing_asks_for(

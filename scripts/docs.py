@@ -2114,7 +2114,7 @@ def indexed_pages(html: Path) -> list[str]:
     found: list[str] = []
     for path in html.rglob("index.html"):
         rel = path.relative_to(html).as_posix()
-        if rel == "search/index.html":
+        if rel == "search/index.html" or not path.is_file():
             continue
         page = _Page()
         page.feed(path.read_text(encoding="utf-8", errors="replace"))
@@ -2382,8 +2382,6 @@ def root_problems(root: Path, site: Path, latest: Path | None = None) -> list[st
                 continue
             if not end.startswith("https://") and served(site, end) is None:
                 problems.append(f"_redirects: {url} leads to {end}, no page")
-            if url == f"{BASE_PATH}/latest/":
-                home = served(site, end)
     if "versions.json" in text:
         urls: list[str] = []
         try:
@@ -2391,6 +2389,8 @@ def root_problems(root: Path, site: Path, latest: Path | None = None) -> list[st
             if not isinstance(versions, list):
                 raise TypeError("not a list")
             urls = [str(version["url"]) for version in versions]
+            (newest,) = [v["url"] for v in versions if v.get("preferred")]
+            home = asset(site, str(newest))
         except Exception as error:  # reported, and the rest checked
             problems.append(f"versions.json: cannot be read: {error!r}")
         problems += [
@@ -2406,8 +2406,8 @@ def root_problems(root: Path, site: Path, latest: Path | None = None) -> list[st
         page.close()
         problems += _root_site_problems(root, page, "llms.txt")
     if "sitemap.xml" in text:
-        newest = None if home is None else home.parent
-        problems += _sitemap_problems(text["sitemap.xml"], site, newest)
+        release = None if home is None else home.parent
+        problems += _sitemap_problems(text["sitemap.xml"], site, release)
     if "404.html" in text:
         pages: dict[str, _Page] = {}
         problems += _file_problems(
@@ -2428,9 +2428,9 @@ def root_problems(root: Path, site: Path, latest: Path | None = None) -> list[st
 def _sitemap_problems(text: str, site: Path, newest: Path | None) -> Iterator[str]:
     """What is wrong with ``sitemap.xml``.
 
-    ``newest`` is the directory of the release ``latest`` leads to. When it
-    leads to no page, ``root_problems`` has said so, and the sitemap is not
-    compared with that release's pages.
+    ``newest`` is the directory of the release ``versions.json`` prefers.
+    When that file does not lead to one, ``root_problems`` has said so, and
+    the sitemap is not compared with the release's pages (None).
     """
     try:
         # The file this script has just written, not one from outside.
