@@ -271,7 +271,12 @@ def vary_on_principal[F: Callable[..., Any]](view: F) -> F:
       view, with the decorator or without;
     - a stored page is served to a request with an ended session's cookie
       until the entry expires;
-    - a header that a backend reads and does not declare is not added.
+    - a header that a backend reads and does not declare is not added;
+    - before 6.1, Django joins the values of the headers with nothing between
+      them when it builds the key of a stored page (ticket 37101), so with two
+      or more declared headers, ``1`` and ``11`` get the page stored for
+      ``11`` and ``1``. A backend whose header values can meet that way
+      declares ``*`` there.
 
     Outside the cache the decorator runs too late for a plain response, which
     the cache has stored by then; the host cannot check the order. A cached

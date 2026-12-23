@@ -17,6 +17,7 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
+import django
 import pytest
 from asgiref.sync import async_to_sync, sync_to_async
 from django.contrib.auth import get_user_model
@@ -653,6 +654,29 @@ def test_a_cache_at_the_view_keeps_the_values_of_a_declared_header_apart(
             assert response.headers["Vary"] == union[0]
     cache.clear()
     assert ran == runs
+
+
+def test_two_declared_headers_run_together_in_the_cache_before_django_6_1() -> None:
+    """Pins what the host cannot keep: before 6.1, Django joins the values of
+    the headers with nothing between them in a stored page's key (ticket
+    37101). When it fails, the host notes and the limits page are read again.
+    """
+    ran: list[tuple[str, str]] = []
+
+    @cache_page(60)
+    def view(request: HttpRequest) -> HttpResponse:
+        ran.append((request.headers["X-Tenant"], request.headers["X-User"]))
+        response = HttpResponse()
+        _principal.add_vary(response, ("x-tenant", "x-user"))
+        return response
+
+    cache.clear()
+    for tenant, user in (("1", "11"), ("11", "1"), ("1", "11")):
+        headers = {"X-Tenant": tenant, "X-User": user}
+        view(RequestFactory().get("/toy/", headers=headers))
+    cache.clear()
+    apart = [("1", "11"), ("11", "1")]
+    assert ran == (apart if django.VERSION >= (6, 1) else apart[:1])
 
 
 @pytest.mark.spec("APP-72")
