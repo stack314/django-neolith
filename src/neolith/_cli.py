@@ -1,12 +1,13 @@
-"""The ``neolith`` command line: ``neolith run``, ``neolith migrate`` and
-``neolith check`` (spec 05; ADR 0022 Decisions 9 to 12; ADR 0030
-Decision 7).
+"""The ``neolith`` command line: ``neolith run``, ``neolith migrate``,
+``neolith check`` and ``neolith manage`` (spec 05; ADR 0022 Decisions 9 to 12;
+ADR 0030 Decision 7; ADR 0041 Decisions 3 to 5).
 
 ::
 
     neolith run <app> [<app> ...] --settings <module> [--bind <host>:<port>]
     neolith migrate <app> [<app> ...] --settings <module>
     neolith check <app> [<app> ...] --settings <module>
+    neolith manage <app> [<app> ...] --settings <module> -- <command> [<arg> ...]
     neolith --version
 
 Each ``<app>`` is the import path of an app package. ``--settings`` names
@@ -34,6 +35,13 @@ then builds and sets the host up with every new database connection
 refused (``neolith._check.guarded``), so an app that queries while it loads
 is refused with that as the cause; then it runs the ``checkapps`` command,
 which exits with the check's status.
+
+``neolith manage`` hands what follows the ``--`` to Django's own dispatcher,
+the function a project's ``manage.py`` calls, once the settings are
+configured. The dispatcher loads the apps, and the output and the exit status
+are the command's. No handler is built, so the host does not boot. Four
+commands and two options are not passed on; they are refused as a mistake in
+the arguments, before the deployer's module is imported.
 """
 
 import argparse
@@ -48,7 +56,7 @@ from collections.abc import Sequence
 from typing import Any, Final
 
 from django.core.exceptions import ImproperlyConfigured
-from django.core.management.base import CommandError
+from django.core.management.base import CommandError, CommandParser
 
 from neolith import __version__, _entry, _naming
 
@@ -62,6 +70,27 @@ _LABEL: Final = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 _NUMBER: Final = re.compile(r"[0-9]+|0[xX][0-9A-Fa-f]*")
 _SETTINGS: Final = "DJANGO_SETTINGS_MODULE"
 _SHOWN: Final = 300
+
+# What neolith manage keeps back, and what to run instead (ADR 0041 Decision 4).
+_DEVELOPMENT: Final = "neolith run is the development server"
+_KEPT_BACK: Final = {
+    "migrate": (
+        "the migrate step is neolith migrate <app> [<app> ...] --settings <module>"
+    ),
+    "runserver": _DEVELOPMENT,
+    "testserver": _DEVELOPMENT,
+    "checkapps": (
+        "the boundary check is neolith check <app> [<app> ...] --settings <module>"
+    ),
+}
+_NO_COMMAND: Final = (
+    "expected --, then a command, as neolith manage <app> [<app> ...] --settings "
+    "<module> -- <command>"
+)
+_NO_DEFAULT: Final = (
+    "this host has no default database; where the command takes --database, name "
+    "the app's own, as --database <label>"
+)
 
 
 def parse_bind(text: str) -> tuple[str, int, bool]:
@@ -149,7 +178,8 @@ class _Once(argparse.Action):
         setattr(namespace, self.dest, values)
 
 
-def _parser() -> argparse.ArgumentParser:
+def _parsers() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
+    """The command line's parser, and that of ``neolith manage`` in it."""
     parser = argparse.ArgumentParser(
         prog="neolith",
         description="Host neolith apps from their declarations.",
@@ -194,7 +224,22 @@ def _parser() -> argparse.ArgumentParser:
         ),
         allow_abbrev=False,
     )
-    for command in (run, migrate, check):
+    manage = commands.add_parser(
+        "manage",
+        help="run a Django command in a host of the named apps",
+        usage=("%(prog)s [-h] --settings module app [app ...] -- command [arg ...]"),
+        description=(
+            "Set the named apps up in one host and run a command of Django or "
+            "of an app in it, as manage.py does in a project. The command and "
+            "its arguments follow a --, and its output and exit status are its "
+            "own. Not passed on: the commands migrate, runserver, testserver "
+            "and checkapps, and the options --settings and --pythonpath. A "
+            "command that takes --database is given the app's label there: the "
+            "host has no default database."
+        ),
+        allow_abbrev=False,
+    )
+    for command in (run, migrate, check, manage):
         command.add_argument(
             "apps", nargs="+", metavar="app", help="the import path of an app package"
         )
@@ -212,7 +257,65 @@ def _parser() -> argparse.ArgumentParser:
         metavar="host:port",
         help=f"the address to serve on (default {_DEFAULT_BIND})",
     )
-    return parser
+    return parser, manage
+
+
+def _parse(argv: Sequence[str]) -> tuple[argparse.Namespace, list[str]]:
+    """Read the command line: its arguments, and what ``neolith manage``
+    passes on, which is empty for every other command. A mistake prints usage
+    and exits with status 2.
+    """
+    parser, manage = _parsers()
+    own, passed = list(argv), []
+    if own[:1] == ["manage"]:
+        if "--" in own:
+            at = own.index("--")
+            own, passed = own[:at], own[at + 1 :]
+        elif not {"-h", "--help"}.intersection(own):
+            # Said before the rest is judged: the parser would take the
+            # command for an app, or its options for unknown ones.
+            manage.error(_NO_COMMAND)
+    arguments = parser.parse_args(own)
+    if arguments.command == "manage":
+        if not passed:
+            manage.error(_NO_COMMAND)
+        refused = _not_passed_on(passed)
+        if refused is not None:
+            manage.error(refused)
+    return arguments, passed
+
+
+def _not_passed_on(passed: Sequence[str]) -> str | None:
+    """Why ``passed``, a command's name and its arguments, is not handed to
+    Django, or None when it is.
+    """
+    name, *rest = passed
+    if name in _KEPT_BACK:
+        return f"{name} is not passed on; {_KEPT_BACK[name]}"
+    # The parse of ManagementUtility.execute, so that the two options are
+    # found where Django would act on them. An abbreviation is not found: only
+    # the command's own parser knows one from an option of the command.
+    parser = CommandParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--settings")
+    parser.add_argument("--pythonpath")
+    parser.add_argument("args", nargs="*")
+    try:
+        options, _ = parser.parse_known_args(rest)
+    except CommandError:
+        # An option with no value. Django goes on here too, and the command's
+        # own parser refuses it.
+        return None
+    if options.settings is not None:
+        return (
+            "--settings after -- is not passed on; the host is the one named "
+            "before the --"
+        )
+    if options.pythonpath is not None:
+        return (
+            "--pythonpath after -- is not passed on; Django would add it to "
+            "sys.path only after the host is built"
+        )
+    return None
 
 
 class _HostLog(logging.Handler):
@@ -248,7 +351,7 @@ class _HostLog(logging.Handler):
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the ``neolith`` command line; return the exit status."""
-    arguments = _parser().parse_args(argv)
+    arguments, passed = _parse(sys.argv[1:] if argv is None else argv)
     # A standard stream that is closed is None in Python; nothing the host
     # prints may stop it.
     for stream in ("stdout", "stderr"):
@@ -267,8 +370,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run(arguments)
         if arguments.command == "check":
             return _check(arguments)
+        if arguments.command == "manage":
+            return _manage(arguments, passed)
         return _migrate(arguments)
     except (ImproperlyConfigured, CommandError) as refusal:
+        if arguments.command == "manage" and isinstance(refusal, CommandError):
+            # Django lets this one out for --traceback only.
+            raise
         _report(refusal, log.printed)
         return 1
 
@@ -310,6 +418,38 @@ def _check(arguments: argparse.Namespace) -> int:
         # The command exits with the check's status itself when it is not 0.
         call_command("checkapps", stdout=sys.stdout, stderr=sys.stderr)
     return 0
+
+
+def _manage(arguments: argparse.Namespace, passed: Sequence[str]) -> int:
+    from django.apps import apps
+    from django.core.management import execute_from_command_line
+
+    _entry.configure(arguments.settings, arguments.apps)
+    # Django shows this in its usage and its hints, so that they can be typed.
+    shown = " ".join(
+        ["neolith manage", *arguments.apps, "--settings", arguments.settings, "--"]
+    )
+    try:
+        execute_from_command_line([shown, *passed])
+    except ImproperlyConfigured as error:
+        # Until the apps are ready no command has run.
+        if apps.ready and _is_blank_default(error):
+            raise ImproperlyConfigured(f"{error}\n{_NO_DEFAULT}") from error
+        raise
+    return 0
+
+
+def _is_blank_default(error: ImproperlyConfigured) -> bool:
+    """Whether Django's dummy database backend raised ``error``. In a host
+    named by its apps only ``default`` has that backend: the builder refuses
+    it for any other alias.
+    """
+    from django.db.backends.dummy import base
+
+    at = error.__traceback__
+    while at is not None and at.tb_next is not None:
+        at = at.tb_next
+    return at is not None and at.tb_frame.f_code is base.complain.__code__
 
 
 def _run(arguments: argparse.Namespace) -> int:

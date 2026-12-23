@@ -47,7 +47,7 @@ What this version does. The [changelog](https://github.com/stack314/django-neoli
 - **HTTP transport.** `NEOLITH["REMOTE_PROVIDERS"]` names a provider that another host serves, and a connector then sends that contract's calls over HTTP with a token signed by the calling app's key in `NEOLITH["SIGNING_SECRETS"]`. The host serves its own contract endpoints, names the app that calls them through `NEOLITH["CALLER_BACKENDS"]`, and serves an OpenAPI 3.1.2 document at `/.well-known/neolith/openapi.json`; the client uses only the standard library.
 - **`local-first` routing.** `NEOLITH["ROUTING_POLICIES"]` can name `local-first` for a contract version with two or more providers, tried in order; an idempotent call moves to the next on `unavailable`, within its one deadline.
 - **Conformance suite.** Spec 06's suite runs each contract case over the in-process and the HTTP transports and checks that they give one outcome.
-- **One app alone.** `neolith run <app>` boots apps from their declarations and serves them, and `neolith migrate <app>` applies each app's migrations to its own database.
+- **One app alone.** `neolith run <app>` boots apps from their declarations and serves them, `neolith migrate <app>` applies each app's migrations to its own database, and `neolith manage <app>` runs Django's commands and the apps' own in the same host.
 - **Boundary check.** `neolith check <app> [<app> ...] --settings <module>`, or `manage.py checkapps` in a host built by a settings module, reports before deployment what the hosted apps do across an app boundary, such as a relation to another app's model; it opens no database connection itself and refuses any while it runs (under `manage.py checkapps`, only once Django has loaded the apps). An app listed in `[tool.neolith] boundary-report-only` in `pyproject.toml` is reported without failing the check.
 
 Not yet in this version: events. See the roadmap below.
@@ -182,6 +182,22 @@ $ gunicorn neolith.wsgi:application
 ```
 
 An ASGI server is given `neolith.asgi:application`. The other form is a settings module like the one above, which a host with a `default` database needs. A host that is refused raises as the server imports it, and the [host notes](https://github.com/stack314/django-neolith/blob/main/docs/django-host.md#serving-in-production) say how each server is made to stop then.
+
+Django's commands, and those of the apps, reach the same host after a `--`:
+
+```console
+$ neolith manage inventory shop --settings deploy -- makemigrations inventory
+$ neolith manage inventory shop --settings deploy -- shell
+```
+
+`migrate`, `runserver`, `testserver` and `checkapps` are not passed on, since `neolith migrate`, `neolith run` and `neolith check` do their work. The host has no `default` database, so give `--database <label>`, with the app's label, to a command that takes it: `dbshell`, `dumpdata`, `flush`, `inspectdb`, `loaddata`, `showmigrations`, `sqlflush`, `sqlmigrate` and `sqlsequencereset`. The [host notes](https://github.com/stack314/django-neolith/blob/main/docs/django-host.md#djangos-commands) name the forms it does not help, and say why an abbreviated `--settings` after the `--` is not refused.
+
+Before a deployment, run both checks, neolith's of the app boundaries and Django's of the settings:
+
+```console
+$ neolith check inventory shop --settings deploy
+$ neolith manage inventory shop --settings deploy -- check --deploy
+```
 
 On `SIGINT` or `SIGTERM`, `neolith run` stops taking requests and gives each request in flight until `NEOLITH["REQUEST_DEADLINE"]`, or 30 seconds when that is `None`. Under another server, give its graceful shutdown a timeout no shorter than the request deadline. In a host built by a settings module, `manage.py migrateapps` is the migrate step, and `manage.py migrateapps --check` reports what the host would refuse at start-up. `neolith --version` prints the installed version.
 

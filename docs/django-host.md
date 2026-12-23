@@ -1,6 +1,6 @@
 # Django host notes
 
-These notes are django-neolith's implementation documentation, not part of any decision. They record how the host meets the request-root rules of [ADR 0017](adr/0017-call-context-explicit-at-the-action-ambient-for-propagation.md) Decision 4 on Django 5.2, and how it serves and makes calls over HTTP under [ADR 0011](adr/0011-the-host-serves-contract-endpoints-itself.md), [ADR 0014](adr/0014-pluggable-connector-transports.md), [ADR 0027](adr/0027-a-caller-backend-names-the-calling-app-over-http.md) and [ADR 0028](adr/0028-the-http-transport-uses-the-standard-library-only.md), with the edge cases found in review. [Serving in production](#serving-in-production) shows how a host named by its apps is served ([ADR 0041](adr/0041-a-host-named-by-its-apps-is-served-and-managed-without-a-settings-module.md)). Where these notes and a record differ, the record governs. [Limits](site/limits.md) lists what the host does not do, one line per limit.
+These notes are django-neolith's implementation documentation, not part of any decision. They record how the host meets the request-root rules of [ADR 0017](adr/0017-call-context-explicit-at-the-action-ambient-for-propagation.md) Decision 4 on Django 5.2, and how it serves and makes calls over HTTP under [ADR 0011](adr/0011-the-host-serves-contract-endpoints-itself.md), [ADR 0014](adr/0014-pluggable-connector-transports.md), [ADR 0027](adr/0027-a-caller-backend-names-the-calling-app-over-http.md) and [ADR 0028](adr/0028-the-http-transport-uses-the-standard-library-only.md), with the edge cases found in review. [Serving in production](#serving-in-production) and [Django's commands](#djangos-commands) show how a host named by its apps is served and managed ([ADR 0041](adr/0041-a-host-named-by-its-apps-is-served-and-managed-without-a-settings-module.md)). Where these notes and a record differ, the record governs. [Limits](site/limits.md) lists what the host does not do, one line per limit.
 
 ## Request roots
 
@@ -246,6 +246,59 @@ from neolith.wsgi import application
 | uWSGI | It goes on without an application, and answers every request with 500. | `--need-app`: it exits when no application is loaded. |
 
 This was read in the source of gunicorn 27.0.1 and uvicorn 0.58.0 and in uWSGI's options, and each row was run with a host that Boot refused, with uWSGI 2.0.31. For uWSGI, set `--enable-threads` too: the host reads its schema and resolves the names of remote providers on threads.
+
+## Django's commands
+
+A host named by its apps has no `manage.py`. `neolith manage` builds that host and hands a command to Django's own dispatcher, the function a project's `manage.py` calls ([ADR 0041](adr/0041-a-host-named-by-its-apps-is-served-and-managed-without-a-settings-module.md) Decisions 3 to 6):
+
+```
+neolith manage <app> [<app> ...] --settings <module> -- <command> [<arg> ...]
+
+neolith manage <app> --settings <module> -- makemigrations <label>
+neolith manage <app> --settings <module> -- shell
+```
+
+- The `--` is required. Before it an app is named by its import path; after it, by its label.
+- The command is any command of Django or of a hosted app, apart from the four below. Its output and exit status are its own, and `neolith` prints a refusal of the host as it does for `neolith migrate`.
+- The host is set up and not booted, so a command runs before the migrate step too.
+- A closed host installs no `auth`, so `createsuperuser` and `changepassword` do not exist in it.
+
+**What is not passed on.** Each of these is refused with usage text and status 2, before the deployer's module is imported:
+
+| After the `--` | Use |
+|---|---|
+| `migrate` | `neolith migrate`. Django's own, given one alias and no label, writes every app's history into that one database. `migrateapps`, with its `--check`, is passed on. |
+| `runserver`, `testserver` | `neolith run`. |
+| `checkapps` | `neolith check`. |
+| `--settings` | The host is the one named before the `--`. |
+| `--pythonpath` | The working directory or `PYTHONPATH`. Django would act on the option only after the host is built. |
+
+`help` lists what Django lists, the four commands included. The two options are found with the parse of Django's dispatcher, which takes their names whole. An abbreviation, such as `--setting` or `--python`, is passed on, and the command takes it for the whole option: `--setting` then changes nothing, and `--python` adds to `sys.path` once the host is built. Write neither.
+
+**Name the database.** The host has no `default` database, and neolith does not choose another. Give each of these commands `--database <label>`, with the label of the app: `dbshell`, `dumpdata`, `flush`, `inspectdb`, `loaddata`, `showmigrations`, `sqlflush`, `sqlmigrate` and `sqlsequencereset`.
+
+```
+neolith manage <app> [<app> ...] --settings <module> -- showmigrations --database <label>
+```
+
+Without it, most of them end in Django's error for a blank `default`, "settings.DATABASES is improperly configured", and `neolith` adds a line that names the option. Two end without an error and look right: `dumpdata <label>` writes `[]`, and `sqlsequencereset <label>` prints "No sequences found."
+
+**Where naming one does not help:**
+
+- `makemigrations <label> --update` reads `default` and takes no `--database`. Delete the last migration, if no database has applied it, and make it again.
+- `createcachetable <table>` takes `--database <label>`, exits with 0 and creates no table: a cache table is not one of the app's own.
+- `squashmigrations <label> <migration>` on Django 5.2 reads `default` and takes no `--database`. Later releases read no database, and it works.
+
+**`test`** runs in one process. With `--parallel` it also runs where worker processes are forked; where they are started another way, as on Python 3.14 and later by default, they have no settings and the run fails. A suite that runs in parallel there, or under pytest-django, uses a settings module.
+
+**Before deployment**, run two checks. The first is neolith's boundary check, described next; the second is Django's own, with the settings that matter in production and neolith's warnings, such as `neolith.W006`:
+
+```
+neolith check <app> [<app> ...] --settings <module>
+neolith manage <app> [<app> ...] --settings <module> -- check --deploy
+```
+
+`check --deploy` exits with 0 when it has only warnings; `--fail-level WARNING` makes them fail the run.
 
 ## The check before deployment
 
