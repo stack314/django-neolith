@@ -44,8 +44,8 @@ Changelog = "https://github.com/stack314/django-neolith/blob/main/CHANGELOG.md"
 [dependency-groups]
 # markdown-it-py: the spec trace parses spec/ as CommonMark (ADR 0018). Development
 # and CI only, never a runtime dependency; pinned so the parse cannot drift.
-# hypothesis, hypothesis-jsonschema and jsonschema: the contract round-trip
-# property test (spec 01, CON-16). Test only.
+# hypothesis and jsonschema: the contract round-trip property test (spec 01,
+# CON-16). Test only.
 # griffe: tests/test_api_docs.py reads the public API's docstrings with it.
 # Test only; pinned so its reading of a docstring cannot drift.
 # trustme: the HTTP client's TLS tests make a test authority at run time, so no
@@ -61,9 +61,7 @@ test = [
     "pytest-django>=4.11",
     "packaging>=25",
     "markdown-it-py==4.2.0",
-    # hypothesis 6.172 removed conjecture.utils.many, which hypothesis-jsonschema 0.23.2 (the newest) calls.
-    "hypothesis>=6.170,<6.172",
-    "hypothesis-jsonschema>=0.23.2",
+    "hypothesis>=6.170",
     "jsonschema>=4.26",
     # The property test checks "date" and "date-time" formats; jsonschema needs
     # this to check "date-time" and otherwise skips it silently.

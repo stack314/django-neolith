@@ -481,8 +481,8 @@ class Tree(BaseModel):
 
 @pytest.mark.spec("CON-16")
 def test_recursive_record_round_trips_through_its_description() -> None:
-    # hypothesis-jsonschema cannot generate from recursive references, so this
-    # one value is written by hand.
+    # Written by hand, so that the depth is known. tests/test_strategies.py
+    # draws values of a record that refers to itself.
     schema = _declare(Tree)
     value = {"name": "a", "children": [{"name": "b", "children": [{"name": "c"}]}]}
     _round_trip(Tree, schema, value)
