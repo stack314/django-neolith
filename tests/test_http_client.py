@@ -753,18 +753,21 @@ class Counted(socket.socket):
 
 
 def flood(head: bytes, unit: bytes) -> Script:
-    """Answer with ``head``, then ``unit`` until the client closes."""
+    """Answer with ``head``, then ``unit`` until the client closes, or 16 MiB
+    of it: a client that does not refuse the body then fails the test instead
+    of filling the memory.
+    """
 
     def script(sock: socket.socket) -> None:
         read_request(sock)
         sock.sendall(head)
-        while True:
+        for _ in range(16 * 1024 * 1024 // len(unit)):
             sock.sendall(unit)
 
     return script
 
 
-# Bodies that do not end, by framing; the lines are as long as the table
+# Bodies far above the limit, by framing; the lines are as long as the table
 # admits, so the client holds the most it ever does past the limit.
 FLOODS = {
     "a declared length": (LENGTH % 10**10, b"a" * 65536),
