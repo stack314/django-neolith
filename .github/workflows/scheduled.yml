@@ -1,12 +1,14 @@
 name: Scheduled run
 
-# The test matrix installs from version ranges, so a new release of a
-# dependency can break the suite with no change here, and an advisory can be
-# published against a version a fresh install picks. This run finds both
-# without waiting for the next pull request.
+# The test matrix installs from version ranges, so a new release within them
+# can break the suite with no change here, and an advisory can be published
+# against a version a fresh install picks. This run finds both without waiting
+# for the next pull request. A new Django series is audited here, and tested
+# once the matrix names it.
 #
 # GitHub runs a schedule on the default branch only. When a scheduled run
-# fails, GitHub notifies the account that last changed the cron line below.
+# fails, GitHub notifies the account that last changed the cron line below or,
+# if the workflow was disabled since, the one that enabled it again.
 on:
   schedule:
     # Mondays, off the full hour, when GitHub delays or drops scheduled runs.
