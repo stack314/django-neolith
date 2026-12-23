@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Accepted:** 2026-11-11
+- Narrowed by [0039](0039-the-http-client-bounds-a-response-body-and-its-name-resolutions.md) (Decision 3)
 - **Date:** 2026-11-03
 
 ## Context

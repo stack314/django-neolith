@@ -85,6 +85,8 @@ A caller writes HTTP/1.1. These rules keep every response the caller accepts to 
 
 **HTTP-6.** A caller MUST fail a call with `unavailable` when the response is not one with a single reading under RFC 9112. That covers a status line other than `HTTP/1.1` or `HTTP/1.0`, a space, three digits and a space; a field line with whitespace before its colon, folded onto the line before, or holding a CR or LF that does not end it; more than one `Content-Length` field, or one that is not all digits; a `Transfer-Encoding` other than `chunked`, or any in an HTTP/1.0 response; `Content-Length` and `Transfer-Encoding` together; a chunk size that is not hexadecimal digits; and a body that ends before its framing says it does. The caller then closes the connection.
 
+**HTTP-48.** A caller MAY refuse a response whose body is above a limit of its own. It refuses before it reads the body when the response states the body's length. It then fails the call with `internal` when the status is a success, and otherwise as a response that carries no neolith error body (HTTP-19), and closes the connection. HTTP-6 comes first for what the caller has read when it refuses; this comes before HTTP-6 for the rest of the body.
+
 **HTTP-17.** A caller MUST read the budget it sends in `Neolith-Timeout` once it has a connection ready to write the request on, so that the time it took to reach the provider is not counted again by the provider's host. A budget under 1 ms then fails the call with `timeout`, unsent (TRN-28).
 
 ## Receiving a call
