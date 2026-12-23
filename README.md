@@ -189,13 +189,13 @@ On `SIGINT` or `SIGTERM`, `neolith run` stops taking requests and gives each req
 
 ## Roadmap
 
-The steps to 0.1 are in the [roadmap](https://github.com/stack314/django-neolith/blob/main/docs/roadmap.md).
+The [roadmap](https://github.com/stack314/django-neolith/blob/main/docs/roadmap.md) gives the content of 0.2.0, a proposed order for what follows it and, as history, the steps to 0.1.
 
 ## Links
 
 - [Vision](https://github.com/stack314/django-neolith/blob/main/VISION.md)
 - [Specification](https://github.com/stack314/django-neolith/blob/main/spec/README.md) (draft 0.1)
-- [Roadmap to 0.1](https://github.com/stack314/django-neolith/blob/main/docs/roadmap.md)
+- [Roadmap](https://github.com/stack314/django-neolith/blob/main/docs/roadmap.md)
 - [Guiding principles](https://github.com/stack314/django-neolith/blob/main/docs/principles.md)
 - [Architecture decision records](https://github.com/stack314/django-neolith/blob/main/docs/adr/README.md)
 - [Open questions](https://github.com/stack314/django-neolith/blob/main/docs/open-questions.md)
