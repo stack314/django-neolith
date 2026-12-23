@@ -180,8 +180,8 @@ def test_the_replacement_connection_is_held_to_the_same_time() -> None:
 
     def first(sock: socket.socket) -> None:
         read_request(sock)
+        ends.append(sock)  # before the answer, which lets the test go on
         sock.sendall(OK)
-        ends.append(sock)
         provider.release.wait(10)
 
     provider = Timed([first, answer(OK)])

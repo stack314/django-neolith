@@ -1136,8 +1136,8 @@ def test_a_first_send_refused_on_a_reused_connection_moves_to_one_new_connection
 
     def first(sock: socket.socket) -> None:
         read_request(sock)
+        ends.append(sock)  # before the answer, which lets the test go on
         sock.sendall(OK)
-        ends.append(sock)
         provider.release.wait(10)
 
     pool, provider = provide(first, answer(OK))
@@ -1182,8 +1182,8 @@ def test_the_replacement_connection_is_the_only_one(
 
     def first(sock: socket.socket) -> None:
         read_request(sock)
+        ends.append(sock)  # before the answer, which lets the test go on
         sock.sendall(OK)
-        ends.append(sock)
         provider.release.wait(10)
 
     pool, provider = provide(first, lambda sock: None)
