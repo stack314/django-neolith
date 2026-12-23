@@ -62,9 +62,9 @@ _SHOWN: Final = 160
 
 
 class EarlyRead(ImproperlyConfigured):
-    """A setting was read while the command line read the deployer's module
-    or an app's declaration, before settings exist: ``neolith._unset``, the
-    settings module Django is pointed at meanwhile, raises it.
+    """A setting was read while a host named by its apps read the deployer's
+    module or an app's declaration, before settings exist: ``neolith._unset``,
+    the settings module Django is pointed at meanwhile, raises it.
     """
 
     def __init__(self) -> None:
@@ -93,9 +93,10 @@ def configure(
 ) -> dict[str, Any]:
     """Run Declare, Resolve and Configure; return the whole settings mapping.
 
-    ``closed`` is for a host named on the command line, which hosts declared
-    apps only in 0.1 (ADR 0022 Decision 4): Configure then also refuses a
-    ``default`` in ``NEOLITH["DATABASES"]``.
+    ``closed`` is for a host named by its apps, on the command line or in a
+    server process's environment, which hosts declared apps only (ADR 0041
+    Decision 1): Configure then also refuses a ``default`` in
+    ``NEOLITH["DATABASES"]``.
 
     Raises:
         DeclarationError: A hosted app's declaration is refused when its
@@ -285,8 +286,8 @@ def _open_problems(neolith: object) -> list[str]:
     databases = _naming.entry(neolith, "DATABASES") if type(neolith) is dict else None
     if type(databases) is dict and _naming.holds(databases, _databases.DEFAULT):
         return [
-            f"database {_databases.DEFAULT}: neolith run hosts declared apps only "
-            "in 0.1"
+            f"database {_databases.DEFAULT}: a host named by its apps hosts declared "
+            "apps only; a host with a default database is built by a settings module"
         ]
     return []
 

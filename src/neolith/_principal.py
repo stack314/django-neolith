@@ -549,11 +549,11 @@ class Resolution:
         request: HttpRequest,
         trace_id: str,
     ) -> None:
-        self.backends = backends
-        self.vary = vary
+        self.backends: tuple[Built, ...] = backends
+        self.vary: tuple[str, ...] = vary
         # Released once the root is marked, since no search starts after.
         self.request: HttpRequest | None = request
-        self.trace_id = trace_id
+        self.trace_id: str = trace_id
         # Re-entrant: app code that a collection runs, such as a body's
         # finally, can make a call while this thread holds it.
         self._lock = threading.RLock()

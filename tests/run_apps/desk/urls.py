@@ -10,8 +10,11 @@ from django.urls import path
 from tests.run_apps.desk import views
 
 
-def _boom(sender: object, environ: dict[str, object], **kwargs: object) -> None:
-    if environ.get("PATH_INFO") == "/boom/":
+def _boom(
+    sender: object, environ: dict[str, object] | None = None, **kwargs: object
+) -> None:
+    # Django's ASGI handler sends the signal with a scope and no environ.
+    if environ is not None and environ.get("PATH_INFO") == "/boom/":
         raise RuntimeError("a request_started receiver raised")
 
 
