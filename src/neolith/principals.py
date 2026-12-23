@@ -20,6 +20,10 @@ headers the backends declare in ``request_inputs``. The host trusts that
 declaration: a backend that reads a header it does not declare gives
 responses a shared cache may serve to another user.
 
+The host adds those headers after the view has returned. A cache at the view,
+such as Django's ``cache_page``, may have stored the response by then, so a
+view under one asks for them itself, with ``vary_on_principal``.
+
 A principal backend never takes a principal from a ``neolith-`` header such
 as ``Neolith-Principal``: on an ordinary page anyone can send one. The host
 reads that header only on a contract call, from a calling app the
@@ -30,19 +34,23 @@ a contract call over HTTP.
 """
 
 import abc
+import functools
+import inspect
 import uuid
+from collections.abc import Callable
 from typing import Any, Final
 
 from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from django.http import HttpRequest
+from django.http.response import HttpResponseBase
 from django.utils.functional import SimpleLazyObject
 
 from neolith import _naming
-from neolith._context import Principal
+from neolith._context import Principal, UsageError
 
-__all__ = ["DjangoUserBackend", "PrincipalBackend"]
+__all__ = ["DjangoUserBackend", "PrincipalBackend", "vary_on_principal"]
 
 _ISSUER_LIMIT: Final = 255
 _ADMITTED_KEYS: Final = "AutoField, BigAutoField, SmallAutoField or UUIDField"
@@ -236,6 +244,93 @@ class DjangoUserBackend(PrincipalBackend):
             f"the user's key is a {_naming.type_name(key)}, not exactly an int "
             "or a UUID"
         )
+
+
+def vary_on_principal[F: Callable[..., Any]](view: F) -> F:
+    """Add the request inputs of the host's principal backends to ``Vary``
+    at the view, for a view under a cache that stores there (ADR 0042).
+
+    Put it inside the cache, on a view whose page the principal may shape::
+
+        @cache_page(60)
+        @vary_on_principal
+        def orders(request): ...
+
+    A cache that keys on ``Vary`` then serves a stored page only to a request
+    sent with the same values of the headers the backends declare. The names
+    are the ones the principal middleware adds, whichever backends the
+    deployer lists. Every response the view returns gets them, whether or not
+    the view made a contract call. With ``*`` among them Django's caches store
+    nothing; with no backend nothing is added. The decorator reads nothing of
+    the request and looks for no principal.
+
+    The rule is about requests, not about principals:
+
+    - the page of a view that logs a user in is stored under the headers the
+      request came with, before the login, so do not cache such a view at the
+      view, with the decorator or without;
+    - a stored page is served to a request with an ended session's cookie
+      until the entry expires;
+    - a header that a backend reads and does not declare is not added.
+
+    Outside the cache the decorator runs too late for a plain response, which
+    the cache has stored by then; the host cannot check the order. A cached
+    view without the decorator says that its page is the same for every
+    principal, and for a request with none.
+
+    A sync view stays sync and an async view a coroutine function. A
+    class-based view takes it through Django's ``method_decorator``. One
+    with async handlers takes it on those handlers or around ``as_view()``,
+    not on ``dispatch``, which returns a coroutine without being a coroutine
+    function; Django's own ``Vary`` decorators have the same limit.
+
+    Args:
+        view: The view.
+
+    Returns:
+        The view, decorated. It serves as the same app as ``view``, and
+        raises ``neolith.UsageError`` without running ``view`` when it is
+        called while the host is not set up.
+    """
+    if inspect.iscoroutinefunction(view):
+
+        @functools.wraps(view)
+        async def awrapper(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+            union = _union()
+            return _varied(await view(*args, **kwargs), union)
+
+        return awrapper  # type: ignore[return-value]
+
+    @functools.wraps(view)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        union = _union()
+        return _varied(view(*args, **kwargs), union)
+
+    return wrapper  # type: ignore[return-value]
+
+
+def _varied(response: HttpResponseBase, union: tuple[str, ...]) -> HttpResponseBase:
+    from neolith._principal import add_vary  # it imports this module
+
+    add_vary(response, union)
+    return response
+
+
+def _union() -> tuple[str, ...]:
+    """The union of the backends' request inputs in the host set up now,
+    read each time a decorated view runs: a decorator runs at import, before
+    set-up.
+    """
+    from neolith import _host  # it imports this module
+
+    host = _host._current()
+    if host is None:
+        raise UsageError(
+            "vary_on_principal: the host is not set up, so the request inputs of "
+            "its principal backends are not known. A view it decorates runs once "
+            "Django has loaded every app and neolith's set-up has passed"
+        )
+    return host.vary
 
 
 def _user(request: HttpRequest) -> Any:  # noqa: ANN401

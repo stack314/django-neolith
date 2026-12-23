@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Accepted:** 2026-11-12
+- Narrowed by [0042](0042-a-cached-view-asks-for-the-principals-request-inputs-itself.md) (Decision 4)
 - **Date:** 2026-11-12
 
 ## Context

@@ -10,8 +10,10 @@ arguments and hold no state of the host:
   per set-up, and returns every refusal (``neolith.E019``);
 - ``search`` and ``asearch`` ask a list of built backends, in order, about
   one request (Decision 5);
-- ``vary_of`` is the union of the backends' request inputs (Decision 6), and
-  ``cache_problems`` the rule for Django's cache middleware
+- ``vary_of`` is the union of the backends' request inputs (Decision 6),
+  ``add_vary`` adds such a union to a response, for the principal middleware
+  and for ``neolith.principals.vary_on_principal`` (ADR 0042), and
+  ``cache_problems`` is the rule for Django's cache middleware
   (``neolith.E020``).
 
 ``Resolution`` is a request root's one outcome: the principal's sent form,
@@ -36,6 +38,8 @@ from typing import Any, Final, final
 
 from django.core.exceptions import ImproperlyConfigured
 from django.http import HttpRequest
+from django.http.response import HttpResponseBase
+from django.utils.cache import patch_vary_headers
 from django.utils.module_loading import import_string
 
 from neolith import _naming
@@ -51,6 +55,7 @@ __all__ = [
     "Failed",
     "Refused",
     "Resolution",
+    "add_vary",
     "asearch",
     "build",
     "cache_problems",
@@ -330,6 +335,15 @@ def vary_of(backends: Sequence[Built]) -> tuple[str, ...]:
             return _ANY
         names.update(dict.fromkeys(built.inputs))
     return tuple(names)
+
+
+def add_vary(response: HttpResponseBase, union: tuple[str, ...]) -> None:
+    """Add a ``union`` of request inputs to the response's ``Vary``: a name
+    already there is kept as written, ``("*",)`` makes the header ``*``, and
+    an empty union adds no header.
+    """
+    if union:
+        patch_vary_headers(response, union)
 
 
 def _classes(entry: object) -> type | None:

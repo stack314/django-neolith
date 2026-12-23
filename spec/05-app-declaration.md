@@ -234,11 +234,13 @@ Two first calls made at once may each run a search, so a backend may be asked mo
 
 **APP-60.** When a search has started for a request root, the host MUST add every request header name that its configured backends declare to the `Vary` header of the response, before the response leaves the host, or make the header `*` when a backend declares that it reads something outside the URL and the headers.
 
-**APP-61.** A host MUST NOT add to the `Vary` header of a response when no search has started for its request root.
+**APP-61.** A host MUST NOT add to the `Vary` header of a response when no search has started for its request root, unless the code that handles the request asked for the names (APP-72).
 
-The host adds these names whatever the response holds, so a cache that keys on `Vary` keeps the responses of two principals apart. A cache placed inside the host, between the code that handles the request and the point where the host adds the names, stores a response before they are added; the host cannot reach it.
+**APP-72.** When the code that handles a request asks for them on a response it produces, a host MUST add the names of APP-60 to that response's `Vary` header at the point where the code asks, whether or not a search has started for the request root, or make the header `*` as APP-60 says.
 
-Decision records: [0010](../docs/adr/0010-pluggable-principal-resolution.md), [0017](../docs/adr/0017-call-context-explicit-at-the-action-ambient-for-propagation.md), [0023](../docs/adr/0023-a-request-principal-comes-from-ordered-backends.md).
+The host adds these names whatever the response holds, so a cache that keys on `Vary` keeps the responses of two principals apart. A cache placed inside the host, between the code that handles the request and the point where the host adds the names, stores a response before they are added; the host cannot reach it. Code whose response such a cache stores, and whose response the principal may shape, asks for the names itself (APP-72).
+
+Decision records: [0010](../docs/adr/0010-pluggable-principal-resolution.md), [0017](../docs/adr/0017-call-context-explicit-at-the-action-ambient-for-propagation.md), [0023](../docs/adr/0023-a-request-principal-comes-from-ordered-backends.md), [0042](../docs/adr/0042-a-cached-view-asks-for-the-principals-request-inputs-itself.md).
 
 ### The check before deployment
 

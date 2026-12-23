@@ -40,7 +40,6 @@ from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from django.http import FileResponse, HttpRequest, StreamingHttpResponse
 from django.http.response import HttpResponseBase
-from django.utils.cache import patch_vary_headers
 
 from neolith import _boot, _checks, _context, _endpoint, _host, _principal
 from neolith._serving import label_of
@@ -506,5 +505,5 @@ async def afinish(
 
 def _vary(response: HttpResponseBase, resolution: _principal.Resolution) -> None:
     """Mark the root, and patch ``Vary`` when a search has started."""
-    if resolution.finish() and resolution.vary:
-        patch_vary_headers(response, resolution.vary)
+    if resolution.finish():
+        _principal.add_vary(response, resolution.vary)

@@ -738,9 +738,9 @@ def test_a_cache_page_view_varied_on_the_inputs_keeps_users_apart(
     users: dict[str, str], mode: str
 ) -> None:
     """``cache_page`` stores at the view, where the host cannot add to Vary;
-    a view that varies on the backend's inputs itself, as the host notes
-    say, keeps each user's page apart, and a user's second request is
-    served from the cache, so the case is not vacuous."""
+    a view that varies on the backend's inputs by hand, as the 0.1 host
+    notes said, keeps the two users' pages apart, and a user's second
+    request is served from the cache, so the case is not vacuous."""
     cache.clear()
     with override_settings(MIDDLEWARE=_middleware(mode)):
         one = serve(mode, "/principal/page-cached/", {"Cookie": users["first"]})
@@ -750,6 +750,92 @@ def test_a_cache_page_view_varied_on_the_inputs_keeps_users_apart(
     assert one.body == again.body == f"user {_subject('first')}".encode()
     assert other.body == f"user {_subject('second')}".encode()
     assert views.RAN["page_cached"] == 2
+
+
+# A cache at the view, and vary_on_principal (ADR 0042)
+
+_VARIED = (
+    "vary_page",
+    "avary_page",
+    "VaryPage",
+    "AVaryPage",
+    "vary_template",
+    "avary_template",
+)
+
+
+@pytest.mark.spec("APP-72")
+@pytest.mark.parametrize("view", _VARIED)
+@pytest.mark.parametrize("mode", MODES)
+def test_a_cached_view_that_asks_for_the_names_keeps_requests_apart(
+    users: dict[str, str], mode: str, view: str
+) -> None:
+    """A request with no cookie and two users with a session cookie each
+    never share an entry; each repeat is served from the cache, with the
+    names on it, so the case is not vacuous."""
+    requests: dict[bytes, dict[str, str]] = {
+        b"nobody": {},
+        f"user {_subject('first')}".encode(): {"Cookie": users["first"]},
+        f"user {_subject('second')}".encode(): {"Cookie": users["second"]},
+    }
+    cache.clear()
+    with override_settings(MIDDLEWARE=_middleware(mode)):
+        served = [
+            (serve(mode, f"/principal/{view}/", headers), body)
+            for body, headers in [*requests.items(), *requests.items()]
+        ]
+    cache.clear()
+    for got, body in served:
+        assert got.body == body
+        assert sorted(n.lower() for n in got.vary) == ["authorization", "cookie"]
+    assert views.RAN[view] == len(request_site.WHOM) == 3
+
+
+@pytest.mark.spec("APP-57", "APP-72")
+@pytest.mark.parametrize("view", ["vary_quiet", "avary_quiet"])
+@pytest.mark.parametrize("mode", MODES)
+def test_a_view_that_asks_and_makes_no_call_gets_the_names_and_reads_no_user(
+    users: dict[str, str], mode: str, view: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reads = Reads(monkeypatch)
+    with override_settings(MIDDLEWARE=_middleware(mode)):
+        served = serve(mode, f"/principal/{view}/", {"Cookie": users["first"]})
+    assert served.body == b"quiet"
+    assert reads.count == 0
+    assert served.vary == ["authorization", "cookie"]
+
+
+# The next two pin what the host cannot keep: the order in which Django's
+# cache_page stores and its middleware runs. When one fails, Django has
+# changed that order, and the host notes are read again (ADR 0042).
+
+
+@pytest.mark.parametrize("view", ["bare_page", "vary_outside"])
+@pytest.mark.parametrize("mode", MODES)
+def test_a_cached_page_without_the_names_inside_is_served_to_everyone(
+    users: dict[str, str], mode: str, view: str
+) -> None:
+    cache.clear()
+    with override_settings(MIDDLEWARE=_middleware(mode)):
+        served = [
+            serve(mode, f"/principal/{view}/", headers)
+            for headers in ({"Cookie": users["first"]}, {"Cookie": users["second"]}, {})
+        ]
+    cache.clear()
+    assert {s.body for s in served} == {f"user {_subject('first')}".encode()}
+    assert views.RAN[view] == 1
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_cached_view_that_logs_a_user_in_is_stored_for_requests_with_none(
+    users: dict[str, str], mode: str
+) -> None:
+    cache.clear()
+    with override_settings(MIDDLEWARE=_middleware(mode)):
+        served = [serve(mode, "/principal/vary_login/") for _ in range(2)]
+    cache.clear()
+    assert {s.body for s in served} == {f"user {_subject('first')}".encode()}
+    assert views.RAN["vary_login"] == 1
 
 
 @pytest.mark.spec("APP-16")
