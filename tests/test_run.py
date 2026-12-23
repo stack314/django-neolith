@@ -622,7 +622,8 @@ def test_a_default_database_is_refused_with_the_other_settings_refusals(
     refusals = [line for line in ran.stderr.splitlines() if line.startswith("neolith:")]
     assert refusals == [
         f"neolith: NEOLITH: unknown key 'OTHER'; {NEOLITH_KEYS}",
-        "neolith: database default: neolith run hosts declared apps only in 0.1",
+        "neolith: database default: a host named by its apps hosts declared apps "
+        "only; a host with a default database is built by a settings module",
     ]
 
 

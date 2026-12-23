@@ -41,6 +41,7 @@ from neolith import (
     _configure,
     _context,
     _databases,
+    _entry,
     _host,
     _migrate,
     _naming,
@@ -432,6 +433,7 @@ _CAUSES: dict[str, Callable[[Exception], str]] = {
     "boot": _boot._cause,
     "cli": _cli._cause,
     "configure": _configure._cause,
+    "entry": _entry._cause,
     "host": _host._cause,
     "migrate": _migrate._cause,
 }

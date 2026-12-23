@@ -90,6 +90,16 @@ class Anything(PrincipalBackend):
         return Principal(ISSUER, str(request.META.get("REMOTE_ADDR")))
 
 
+class HeaderUser(DjangoUserBackend):
+    """A project's own inputs, as the backend's docstring asks for them.
+
+    mypy refuses this class unless ``DjangoUserBackend`` declares its inputs
+    as a tuple of any length.
+    """
+
+    request_inputs = ("authorization", "cookie", "x-tenant")
+
+
 class NoInputs(PrincipalBackend):
     def resolve(self, request: HttpRequest) -> Principal | None:
         return None
