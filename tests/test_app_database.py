@@ -576,14 +576,14 @@ ROUTER_ASKED = [
     "many-to-many add",
     "ModelForm.save",
 ]
-# The source record's database lacks the target's table, so these fail
-# before anything is written: set reads the current targets through a join,
-# and create makes the target on the source record's database.
-# How each database says so.
+# How each database says that a table is missing.
 NO_TABLE = {
     "sqlite": ("OperationalError", "no such table: ledger_tag"),
     "postgresql": ("ProgrammingError", 'relation "ledger_tag" does not exist'),
 }
+# The source record's database lacks the target's table, so these fail
+# before anything is written: set reads the current targets through a join,
+# and create makes the target on the source record's database.
 FAILS_FIRST = ["many-to-many set", "many-to-many create"]
 CARVED_OUT = [
     "QuerySet.update with a record",
