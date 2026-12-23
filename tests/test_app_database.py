@@ -2,8 +2,9 @@
 (spec 05, An app's database; ADR 0004, ADR 0009).
 
 Routing is judged as Django runs it: a host in a process of its own, once
-with a real ``default`` and once closed (``default: {}``), on SQLite files,
-with ``neolith.routers.AppRouter`` as its one router. Each process asks
+with a real ``default`` and once closed (``default: {}``), on SQLite files or
+on the server ``tests/databases.py`` names, with
+``neolith.routers.AppRouter`` as its one router. Each process asks
 every routing question over the matrix of owners (hosted apps with and
 without a database, an app with no declaration, Django's contrib apps, and
 labels of no installed app) and prints the answers; the tests here hold
@@ -42,6 +43,7 @@ from hypothesis import strategies as st
 
 from neolith import _checks
 from neolith._checks import database_problems, table_name_problems
+from tests import databases
 from tests.hosting import in_built_host
 
 # A hosted app with a database lives on its own alias, named by its label;
@@ -65,9 +67,8 @@ def home(label: str) -> str:
 
 
 _BODY = """
-import contextlib
 import json
-import sqlite3
+import tempfile
 from pathlib import Path
 import types
 
@@ -86,6 +87,7 @@ from django.db import connection, connections, models, router, transaction
 from neolith.routers import AppRouter
 from tests.app_db.billing.models import Invoice
 from tests.app_db.ledger.models import Account, Entry, Tag
+from tests.databases import rows, tables
 
 # Django fills a blank default in with its dummy backend.
 real_default = settings.DATABASES["default"]["ENGINE"] != "django.db.backends.dummy"
@@ -101,28 +103,15 @@ def outcome(run):
         return ["raised", type(error).__name__]
 
 
-def tables(alias):
-    with contextlib.closing(sqlite3.connect(settings.DATABASES[alias]["NAME"])) as db:
-        return sorted(
-            row[0]
-            for row in db.execute(
-                "select name from sqlite_master where type = 'table' "
-                "and name not like 'sqlite_%'"
-            )
-        )
-
-
 def count(table):
+    # Read from each database itself, not through the host's aliases.
     found = {}
     for alias in ALIASES:
         if alias == "default" and not real_default:
             continue
-        name = settings.DATABASES[alias]["NAME"]
-        with contextlib.closing(sqlite3.connect(name)) as db:
-            if db.execute(
-                "select 1 from sqlite_master where name = ?", (table,)
-            ).fetchone():
-                found[alias] = db.execute(f"select count(*) from {table}").fetchone()[0]
+        database = settings.DATABASES[alias]
+        if table in tables(database):
+            found[alias] = rows(database, f"select count(*) from {table}")[0][0]
     return found
 
 
@@ -133,7 +122,9 @@ migrated = {
     for alias in ALIASES
 }
 schema = {
-    alias: tables(alias) for alias in ALIASES if alias != "default" or real_default
+    alias: tables(settings.DATABASES[alias])
+    for alias in ALIASES
+    if alias != "default" or real_default
 }
 model_tables = sorted(
     [model._meta.app_label, model._meta.db_table]
@@ -292,6 +283,14 @@ class Holder(models.Model):
 
 with connections["billing"].schema_editor() as editor:
     editor.create_model(Holder)
+    # A server refuses a constraint on a table that is in another database;
+    # SQLite takes it when it creates the table. Holder is created without it,
+    # so that the router is what refuses the relation.
+    editor.deferred_sql = [
+        statement
+        for statement in editor.deferred_sql
+        if not statement.references_table("ledger_tag")
+    ]
 
 
 def assign(field, value):
@@ -340,11 +339,12 @@ def bulk_updated():
 
 
 def loaded():
-    fixture = Path(settings.DATABASES["billing"]["NAME"]).parent / "holder.json"
-    fixture.write_text(json.dumps(
-        [{"model": "billing.holder", "pk": 500, "fields": {"loose": far().pk}}]
-    ))
-    call_command("loaddata", str(fixture), database="billing", verbosity=0)
+    with tempfile.TemporaryDirectory() as folder:
+        fixture = Path(folder) / "holder.json"
+        fixture.write_text(json.dumps(
+            [{"model": "billing.holder", "pk": 500, "fields": {"loose": far().pk}}]
+        ))
+        call_command("loaddata", str(fixture), database="billing", verbosity=0)
     return held(500)
 
 
@@ -432,6 +432,7 @@ proxies = {
 }
 
 print(json.dumps({
+    "vendor": connections["ledger"].vendor,
     "migrated": migrated, "schema": schema, "model_tables": model_tables,
     "routes": routes, "migrations": migrations, "relations": relations,
     "querysets": querysets, "placed": placed, "covered": covered, "raw": raw,
@@ -447,16 +448,9 @@ _UNDECLARED = [
 ]
 
 
-def _run(root: Path, *, real_default: bool) -> dict[str, Any]:
-    def sqlite(name: str) -> dict[str, str]:
-        return {"ENGINE": "django.db.backends.sqlite3", "NAME": str(root / name)}
-
-    databases = {
-        **({"default": sqlite("default.sqlite3")} if real_default else {}),
-        "ledger": sqlite("ledger.sqlite3"),
-        "billing": sqlite("billing.sqlite3"),
-    }
-    neolith: dict[str, object] = {"DATABASES": databases}
+def _run(given: databases.Databases, *, real_default: bool) -> dict[str, Any]:
+    aliases = [*(["default"] if real_default else []), "ledger", "billing"]
+    neolith: dict[str, object] = {"DATABASES": given.entries(*aliases)}
     if real_default:
         neolith["UNDECLARED_APPS"] = _UNDECLARED
     body = _BODY.replace("LABELS = json.loads(sys.argv[3])", f"LABELS = {LABELS!r}")
@@ -466,6 +460,7 @@ def _run(root: Path, *, real_default: bool) -> dict[str, Any]:
         {"NEOLITH": neolith, "DEFAULT_AUTO_FIELD": "django.db.models.AutoField"},
     )
     found: dict[str, Any] = json.loads(printed.splitlines()[-1])
+    assert found["vendor"] == given.vendor
     return found
 
 
@@ -473,13 +468,19 @@ HOSTS = ["real default", "closed"]
 
 
 @pytest.fixture(scope="module")
-def ran(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict[str, Any]]:
-    return {
-        host: _run(tmp_path_factory.mktemp(host.replace(" ", "_")), real_default=real)
-        for host, real in (("real default", True), ("closed", False))
-    }
+def ran(
+    tmp_path_factory: pytest.TempPathFactory,
+    django_db_blocker: Any,  # noqa: ANN401
+) -> dict[str, dict[str, Any]]:
+    found = {}
+    for host, real in (("real default", True), ("closed", False)):
+        root = tmp_path_factory.mktemp(host.replace(" ", "_"))
+        with django_db_blocker.unblock(), databases.given(root) as given:
+            found[host] = _run(given, real_default=real)
+    return found
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-18", "APP-19")
 @pytest.mark.parametrize("host", HOSTS)
 def test_a_read_or_a_write_goes_to_the_home_of_the_models_label(
@@ -500,6 +501,7 @@ def test_each_hosted_app_with_a_database_has_an_alias_apart_from_every_other() -
     assert "default" not in homes
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-23")
 @pytest.mark.parametrize("host", HOSTS)
 def test_migrate_is_allowed_only_on_the_home_of_the_label(
@@ -511,6 +513,7 @@ def test_migrate_is_allowed_only_on_the_home_of_the_label(
         assert allowed is (db == home(label)), (db, label, hints, asker)
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-22")
 @pytest.mark.parametrize("host", HOSTS)
 def test_a_relation_is_allowed_only_within_one_home(
@@ -532,6 +535,7 @@ _SET_FORMS = [
 ]
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-22")
 @pytest.mark.parametrize("form", _SET_FORMS)
 @pytest.mark.parametrize("host", HOSTS)
@@ -543,6 +547,7 @@ def test_setting_a_relation_across_homes_is_refused_in_every_form(
     assert ran[host]["descriptors"][form] == ["raised", "ValueError"]
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-22")
 @pytest.mark.parametrize("host", HOSTS)
 def test_setting_a_relation_within_one_home_is_admitted(
@@ -571,6 +576,11 @@ ROUTER_ASKED = [
     "many-to-many add",
     "ModelForm.save",
 ]
+# How each database says that a table is missing.
+NO_TABLE = {
+    "sqlite": ("OperationalError", "no such table: ledger_tag"),
+    "postgresql": ("ProgrammingError", 'relation "ledger_tag" does not exist'),
+}
 # The source record's database lacks the target's table, so these fail
 # before anything is written: set reads the current targets through a join,
 # and create makes the target on the source record's database.
@@ -585,6 +595,7 @@ CARVED_OUT = [
 ]
 
 
+@pytest.mark.data_path
 def test_every_foreign_key_writer_is_classified(
     ran: dict[str, dict[str, Any]],
 ) -> None:
@@ -599,6 +610,7 @@ def test_every_foreign_key_writer_is_classified(
     assert sum(map(len, lists)) == len(set().union(*lists))
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-22")
 @pytest.mark.parametrize("writer", ROUTER_ASKED)
 @pytest.mark.parametrize("host", HOSTS)
@@ -608,6 +620,7 @@ def test_a_writer_that_sets_a_relation_across_homes_is_refused_by_the_router(
     assert ran[host]["writes"][writer] == ["refused", True]
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-22")
 @pytest.mark.parametrize("writer", FAILS_FIRST)
 @pytest.mark.parametrize("host", HOSTS)
@@ -615,10 +628,14 @@ def test_a_writer_that_reads_the_target_on_the_source_database_fails_unwritten(
     ran: dict[str, dict[str, Any]], host: str, writer: str
 ) -> None:
     writes = ran[host]["writes"]
-    assert writes[writer] == ["failed", "OperationalError", "no such table: ledger_tag"]
+    kind, message = NO_TABLE[ran[host]["vendor"]]
+    outcome, raised, said = writes[writer]
+    # PostgreSQL's driver adds the statement, from the second line on.
+    assert (outcome, raised, said.splitlines()[0]) == ("failed", kind, message)
     assert writes["many-to-many rows"] == 0
 
 
+@pytest.mark.data_path
 @pytest.mark.parametrize("writer", CARVED_OUT)
 @pytest.mark.parametrize("host", HOSTS)
 def test_a_key_written_without_the_router_is_left_to_the_check_before_deployment(
@@ -632,6 +649,7 @@ def test_a_key_written_without_the_router_is_left_to_the_check_before_deployment
     assert ran[host]["writes"][writer] == ["stored", ["billing", "far"]]
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-19", "APP-22")
 @pytest.mark.parametrize("host", HOSTS)
 def test_a_proxy_routes_by_its_own_label(
@@ -643,19 +661,20 @@ def test_a_proxy_routes_by_its_own_label(
     reading another app's table.
     """
     proxies = ran[host]["proxies"]
+    no_table, _ = NO_TABLE[ran[host]["vendor"]]
     if host == "real default":
         assert proxies == {
             "legacy.AccountView": [
                 "default",
                 "default",
                 False,
-                ["raised", "OperationalError"],
+                ["raised", no_table],
             ],
             "billing.StaffUser": [
                 "billing",
                 "billing",
                 False,
-                ["raised", "OperationalError"],
+                ["raised", no_table],
             ],
         }
     else:
@@ -669,6 +688,7 @@ def test_a_proxy_routes_by_its_own_label(
         }
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-23")
 @pytest.mark.parametrize("host", HOSTS)
 def test_each_alias_holds_the_tables_of_the_labels_it_is_home_to(
@@ -688,6 +708,7 @@ def test_each_alias_holds_the_tables_of_the_labels_it_is_home_to(
         assert found["migrated"][alias] == ["ok", None]
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-19")
 @pytest.mark.parametrize("host", HOSTS)
 def test_records_land_in_their_apps_own_database(
@@ -716,6 +737,7 @@ def test_records_land_in_their_apps_own_database(
     assert placed["rows"] == rows
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-20")
 @pytest.mark.parametrize("host", HOSTS)
 def test_a_transaction_covers_only_the_writes_to_its_own_database(
@@ -735,6 +757,7 @@ def test_a_transaction_covers_only_the_writes_to_its_own_database(
         assert kept == {t: int(alias != opener) for t, alias in tables.items()}, opener
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-21")
 @pytest.mark.parametrize("host", HOSTS)
 def test_an_operation_that_names_no_database_reaches_no_apps_database(
@@ -1111,10 +1134,6 @@ def test_an_app_that_passes_has_the_same_table_names_under_every_default(
 # The checks through set-up: each refusal stops the host.
 
 
-def _sqlite(path: Path) -> dict[str, str]:
-    return {"ENGINE": "django.db.backends.sqlite3", "NAME": str(path)}
-
-
 _SET_UP = """
 import django
 from django.core.exceptions import ImproperlyConfigured
@@ -1140,7 +1159,7 @@ def test_set_up_stops_the_host_on_each_check(tmp_path: Path) -> None:
                         "ENGINE": "tests.app_db.short_names",
                         "NAME": str(tmp_path / "default.sqlite3"),
                     },
-                    "ledger": _sqlite(tmp_path / "ledger.sqlite3"),
+                    "ledger": databases.sqlite(tmp_path / "ledger.sqlite3"),
                 },
                 "UNDECLARED_APPS": _UNDECLARED,
             },
@@ -1165,8 +1184,8 @@ def test_the_same_apps_set_up_under_a_default_with_no_limit(tmp_path: Path) -> N
         {
             "NEOLITH": {
                 "DATABASES": {
-                    "default": _sqlite(tmp_path / "default.sqlite3"),
-                    "ledger": _sqlite(tmp_path / "ledger.sqlite3"),
+                    "default": databases.sqlite(tmp_path / "default.sqlite3"),
+                    "ledger": databases.sqlite(tmp_path / "ledger.sqlite3"),
                 },
                 "UNDECLARED_APPS": _UNDECLARED,
             },

@@ -12,11 +12,13 @@ import os
 import subprocess
 import sys
 import textwrap
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from tests import databases
 from tests.test_run import DESK, Site
 
 KINDS = ["wsgi", "asgi"]
@@ -145,8 +147,9 @@ def run(
 
 
 @pytest.fixture
-def site(tmp_path: Path) -> Site:
-    return Site(tmp_path)
+def site(tmp_path: Path) -> Iterator[Site]:
+    with databases.given(tmp_path) as given:
+        yield Site(tmp_path, given)
 
 
 def app(site: Site, name: str, body: str, *, above: str = "") -> str:
@@ -387,7 +390,7 @@ def test_a_refusal_of_a_phase_leaves_the_import_and_every_later_one(
     assert name == (expected or "ImproperlyConfigured")
     assert any(line.startswith(message) for line in text.splitlines()), text
     assert same == [True] * 6
-    assert not site.database("desk").exists()
+    assert site.touched("desk") == []
     ran = site.neolith("run", *apps.split(","), "--settings", "deployer")
     assert ran.returncode == 1
     printed = {line.removeprefix("neolith: ") for line in ran.stderr.splitlines()}
