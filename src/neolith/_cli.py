@@ -7,6 +7,7 @@ Decision 7).
     neolith run <app> [<app> ...] --settings <module> [--bind <host>:<port>]
     neolith migrate <app> [<app> ...] --settings <module>
     neolith check <app> [<app> ...] --settings <module>
+    neolith --version
 
 Each ``<app>`` is the import path of an app package. ``--settings`` names
 the deployer's module: it holds the deployer's names, ``NEOLITH`` among
@@ -47,7 +48,7 @@ from typing import Any, Final
 from django.core.exceptions import ImproperlyConfigured
 from django.core.management.base import CommandError
 
-from neolith import _naming
+from neolith import __version__, _naming
 
 __all__ = ["main", "parse_bind"]
 
@@ -152,6 +153,12 @@ def _parser() -> argparse.ArgumentParser:
         prog="neolith",
         description="Host neolith apps from their declarations.",
         allow_abbrev=False,
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+        help="print the installed version and exit",
     )
     commands = parser.add_subparsers(dest="command", required=True, metavar="command")
     run = commands.add_parser(
