@@ -55,12 +55,13 @@ set. A test runs at most one conformance case.
 With pytest-xdist (``-n``, ADR 0043), the workers collect and run the tests and
 the process that started them, the controller, writes the report. Each worker
 hands over what it collected at the end of its session, and the outcomes reach
-the controller as pytest's own test reports. The report has every test or none:
-when a worker dies before it hands over, two workers collected different tests,
-a file could not be collected (the workers run the others, where a serial run
-stops) or ``--dist each`` gives a test several outcomes, the controller leaves
-the report empty, says why and fails the run, so the checker refuses it. A run
-with no workers takes the same path in one process.
+the controller as pytest's own test reports.
+
+The report has every test or none. When the collection was cut short (a marker
+with bad arguments, Ctrl-C) or a file could not be collected, the report is left
+empty and the run fails, so the checker refuses it. With workers, that is also
+so when a worker dies before it hands over, two workers collected different
+tests, or ``--dist each`` gives a test several outcomes.
 """
 
 from __future__ import annotations
@@ -176,6 +177,8 @@ class _Recorder:
         self.each: bool = config.getoption("dist", "no") == "each"
         # What this process collected; the controller collects nothing.
         self.tests: dict[str, dict[str, object]] = {}
+        # Whether ``tests`` has every collected test.
+        self.collected = False
         # How each reported test ended, whether or not it is in the report.
         self.ended: dict[str, dict[str, object]] = {}
         # What each worker the controller started handed over, by worker.
@@ -233,6 +236,8 @@ class _Recorder:
     def pytest_collection_modifyitems(self, items: list[pytest.Item]) -> None:
         for item in items:
             self.record(item)
+        # Not in pytest_collection_finish: pytest calls that after an error too.
+        self.collected = True
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         entry = self.ended.setdefault(report.nodeid, {})
@@ -260,20 +265,26 @@ class _Recorder:
         """What was collected, here or by every worker; None, with the reason
         in ``refused``, if that is not known or is not every test.
         """
-        if not self.workers:
-            return self.tests
-        if self.each:
+        if not self.workers and not self.collected:
+            self.refused = "the collection was cut short"
+            return None
+        if self.workers and self.each:
             self.refused = "--dist each runs a test once in each worker"
             return None
         silent = [name for name, tests in self.workers.items() if tests is None]
         if silent:
             self.refused = "no record from worker " + ", ".join(silent)
             return None
-        if self.uncollected:
-            self.refused = "could not collect " + ", ".join(self.uncollected)
+        # xdist reports a worker whose tests have other names as a failed
+        # collection named after the worker.
+        files = [name for name in self.uncollected if name not in self.workers]
+        if files:
+            self.refused = "could not collect " + ", ".join(files)
             return None
+        if not self.workers:
+            return self.tests
         first, *others = [tests for tests in self.workers.values() if tests is not None]
-        if any(other != first for other in others):
+        if self.uncollected or any(other != first for other in others):
             self.refused = "the workers collected different tests"
             return None
         return first
@@ -281,7 +292,7 @@ class _Recorder:
     def pytest_sessionfinish(self, session: pytest.Session) -> None:
         if self.is_worker:
             output: dict[str, object] = getattr(session.config, "workeroutput")  # noqa: B009
-            output[HANDED_OVER] = self.tests
+            output[HANDED_OVER] = self.tests if self.collected else None
             return
         if self.path is None:
             return

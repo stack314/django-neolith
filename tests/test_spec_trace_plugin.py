@@ -592,7 +592,10 @@ def test_cites_nothing(): pass
 def in_workers(
     pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, *args: str
 ) -> pytest.RunResult:
-    """Run the sample tests in two workers, over an earlier run's report."""
+    """Run the sample tests in two workers, over an earlier run's report.
+
+    A later ``-n`` in ``args`` changes the number of workers.
+    """
     monkeypatch.setenv("PYTHONPATH", str(ROOT))
     # This test may itself run in a worker; the run it starts does not.
     monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
@@ -689,19 +692,31 @@ def test_a_worker_leaves_the_report_to_the_controller(
     assert json.loads((pytester.path / "report.json").read_text())["tests"] == {}
 
 
-def test_workers_that_record_different_requirements_leave_the_report_empty(
-    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("ids", "names"),
+    [
+        # xdist compares the names of the tests only.
+        ("'CON-1' if worker == 'gw0' else 'CON-2'", "range(4)"),
+        ("'CON-1'", "[worker]"),
+        ("'CON-1'", "[1, 2] if worker == 'gw0' else [2, 1]"),
+    ],
+    ids=["requirements", "names", "order"],
+)
+def test_workers_that_collect_different_tests_leave_the_report_empty(
+    pytester: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+    ids: str,
+    names: str,
 ) -> None:
-    # xdist compares the names of the tests only.
     pytester.makepyfile(
         "import os\nimport pytest\n\n"
         "worker = os.environ['PYTEST_XDIST_WORKER']\n\n"
-        "@pytest.mark.spec('CON-1' if worker == 'gw0' else 'CON-2')\n"
-        "@pytest.mark.parametrize('n', range(4))\n"
+        f"@pytest.mark.spec({ids})\n"
+        f"@pytest.mark.parametrize('n', {names})\n"
         "def test_it(n): pass\n"
     )
     ended = in_workers(pytester, monkeypatch)
-    assert ended.ret == pytest.ExitCode.INTERNAL_ERROR
+    assert ended.ret != pytest.ExitCode.OK
     ended.stdout.fnmatch_lines(["*: the workers collected different tests; *"])
     assert (pytester.path / "report.json").read_text() == ""
 
@@ -744,18 +759,63 @@ def test_a_run_of_each_test_in_each_worker_leaves_the_report_empty(
     assert (pytester.path / "report.json").read_text() == ""
 
 
-def test_a_bad_marker_is_a_usage_error_in_a_parallel_run_too(
-    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pytester.makepyfile("""
+_ONE_TEST = """
 import pytest
+
+@pytest.mark.spec("CON-1")
+def test_it(): pass
+"""
+
+# The tests before the bad marker have been recorded when it is read.
+_BAD_MARKER = """
+import pytest
+
+@pytest.mark.spec("CON-1")
+def test_before(): pass
 
 @pytest.mark.spec(1)
 def test_it(): pass
-""")
-    ended = in_workers(pytester, monkeypatch)
+
+@pytest.mark.spec("CON-2")
+def test_after(): pass
+"""
+
+
+@pytest.mark.parametrize("workers", ["0", "1", "2"])
+def test_a_bad_marker_is_a_usage_error_and_leaves_the_report_empty(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, workers: str
+) -> None:
+    pytester.makepyfile(_BAD_MARKER)
+    ended = in_workers(pytester, monkeypatch, "-n", workers)
     assert ended.ret == pytest.ExitCode.USAGE_ERROR
     ended.stderr.fnmatch_lines(["*the spec marker takes one or more requirement IDs*"])
+    assert (pytester.path / "report.json").read_text() == ""
+
+
+@pytest.mark.parametrize("workers", ["0", "1", "2"])
+def test_a_collection_that_is_interrupted_leaves_the_report_empty(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, workers: str
+) -> None:
+    pytester.makepyfile(
+        test_a=_ONE_TEST,
+        test_b="raise KeyboardInterrupt\n",
+    )
+    ended = in_workers(pytester, monkeypatch, "-n", workers)
+    assert ended.ret not in (pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED)
+    assert (pytester.path / "report.json").read_text() == ""
+
+
+@pytest.mark.parametrize("option", [(), ("--continue-on-collection-errors",)])
+def test_a_serial_run_that_cannot_collect_a_file_leaves_the_report_empty(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, option: tuple[str, ...]
+) -> None:
+    pytester.makepyfile(
+        test_a=_ONE_TEST,
+        test_b="import nowhere\n",
+    )
+    ended = in_workers(pytester, monkeypatch, "-n", "0", *option)
+    assert ended.ret not in (pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED)
+    ended.stdout.fnmatch_lines(["*: could not collect test_b.py; *"])
     assert (pytester.path / "report.json").read_text() == ""
 
 
