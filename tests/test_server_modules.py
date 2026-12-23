@@ -44,6 +44,10 @@ _CONFIGURED = (
     "host: Django's settings are already configured; neolith.wsgi and neolith.asgi "
     "build the host themselves"
 )
+_NESTED = (
+    "host: neolith.wsgi and neolith.asgi cannot be imported while a host is built; a "
+    "module of that host imports one"
+)
 _DEFAULT = (
     "database default: a host named by its apps hosts declared apps only; a host "
     "with a default database is built by a settings module"
@@ -418,6 +422,35 @@ def test_an_app_that_imports_a_server_module_is_refused(site: Site, kind: str) -
     assert shown == [["ImproperlyConfigured", _CONFIGURED], [True] * 6]
 
 
+@pytest.mark.spec("APP-1", "APP-16")
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("where", ["deployer", "declaration"])
+def test_a_module_read_before_settings_exist_cannot_import_a_server_module(
+    site: Site, kind: str, where: str
+) -> None:
+    """The set-up holds ``DJANGO_SETTINGS_MODULE`` itself by then: the refusal
+    does not say that the deployer set it."""
+    line = f"import neolith.{_OTHER[kind]}\n"
+    site.deployer({}, below=line if where == "deployer" else "")
+    apps = app(site, "nested", "", above=line if where == "declaration" else "")
+    script = _AGAIN.format(kind=kind, other=_OTHER[kind])
+    (name, text), same = run(site, script, apps=apps)
+    assert name == "ImproperlyConfigured"
+    assert _NESTED in text
+    assert "DJANGO_SETTINGS_MODULE" not in text
+    assert same == [True] * 6
+
+
+@pytest.mark.spec("APP-1", "APP-16")
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_command_given_the_file_a_server_loads_says_so(site: Site, kind: str) -> None:
+    site.deployer(below=f"from neolith.{kind} import application\n")
+    ran = site.migrate()
+    assert ran.returncode == 1
+    assert _NESTED in ran.stderr
+    assert "DJANGO_SETTINGS_MODULE" not in ran.stderr
+
+
 @pytest.mark.spec("APP-16")
 @pytest.mark.parametrize("command", ["run", "migrate", "check"])
 def test_each_command_refuses_a_default_database_in_the_same_words(
@@ -508,6 +541,32 @@ def test_both_modules_in_one_process_serve_one_host(migrated: Site, kind: str) -
         """,
     )
     assert shown == ["WSGIHandler", "ASGIHandler", 1, ["200 OK", "0"], [200, "0"]]
+
+
+@pytest.mark.spec("APP-38")
+@pytest.mark.parametrize("kind", KINDS)
+def test_two_threads_that_import_a_server_module_share_one_build(
+    migrated: Site, kind: str
+) -> None:
+    """The deployer's module starts the second import and gives it time to end.
+    It cannot, since the first holds the lock; without one, it is refused."""
+    with (migrated.root / "deployer.py").open("a", encoding="utf-8") as module:
+        module.write("builtins.second.start()\nbuiltins.second.join(1)\n")
+    shown = run(
+        migrated,
+        f"""
+        import builtins, threading
+
+        found = []
+        builtins.second = threading.Thread(
+            target=lambda: found.append(load({_OTHER[kind]!r}))
+        )
+        first = load({kind!r})
+        builtins.second.join({_WAIT})
+        show(said(first), [said(one) for one in found], builtins.runs)
+        """,
+    )
+    assert shown == [_HANDLERS[kind], [_HANDLERS[_OTHER[kind]]], 1]
 
 
 @pytest.mark.spec("APP-38")

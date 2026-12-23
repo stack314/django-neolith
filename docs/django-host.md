@@ -232,6 +232,8 @@ os.environ.setdefault("NEOLITH_SETTINGS", "<module>")
 from neolith.wsgi import application
 ```
 
+  This file is not the module that `NEOLITH_SETTINGS` names. That module is read while the host is built, so a server module imported in it is refused, by `neolith run` and `neolith migrate` too.
+
 **One host per process.** The host is built and booted when the module is imported, so import it in a server process only. `neolith.wsgi` and `neolith.asgi` may both be imported in one process, with the same two values, and serve one host. Other values are refused, and so is a process whose Django settings something else configured. A handler built before the server forks its workers serves in each of them.
 
 **A refused host.** A refusal, or an error such as one from an app's `ready()`, leaves the import as an exception, so the server has no application. A failed build is not tried again in that process: a later import of either module raises the first error again, whatever the variables then hold. So the process has to end, and what ends it is the server's to say:

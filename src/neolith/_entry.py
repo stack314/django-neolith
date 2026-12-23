@@ -11,8 +11,9 @@ the module, runs the builder for a closed host, configures Django's settings
 and loads the apps.
 
 ``application`` is what the two server modules bind. In order, it raises a
-failure kept from an earlier import; it judges the environment and Django's
-settings, and what those refuse is not kept, since nothing was built; then it
+failure kept from an earlier import; it refuses an import from a module of a
+host that is being built; it judges the environment and Django's settings, and
+what those refuse is not kept, since nothing was built; then it
 builds the host, or uses the one an earlier import built, and builds the
 handler, which boots. A failure from the import of the deployer's module on,
 a refusal or any other error, is kept: Django's settings may be configured
@@ -72,6 +73,7 @@ def application[Handler](handler: Callable[[], Handler]) -> Handler:
     with _LOCK:
         if _failed is not None:
             raise _failed
+        _refuse_nested()
         named = _named()
         _refuse_configured(named)
         try:
@@ -84,6 +86,18 @@ def application[Handler](handler: Callable[[], Handler]) -> Handler:
             raise
         _hosted = named
         return built
+
+
+def _refuse_nested() -> None:
+    """Refuse an import from the deployer's module or an app's declaration.
+    ``set_up`` holds ``DJANGO_SETTINGS_MODULE`` at a value of its own while it
+    reads them, so the row for that variable would blame the deployer.
+    """
+    if os.environ.get(_DJANGO) == _UNSET:
+        raise ImproperlyConfigured(
+            "host: neolith.wsgi and neolith.asgi cannot be imported while a host is "
+            "built; a module of that host imports one"
+        )
 
 
 def _named() -> tuple[str, str]:
