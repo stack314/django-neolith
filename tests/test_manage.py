@@ -18,6 +18,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from neolith import _cli
+from tests import test_run
 from tests.test_run import DESK, Site
 
 TOOLS = "tools"
@@ -97,17 +98,25 @@ class Command(BaseCommand):
 """
 
 
+# The site of the command line's other tests, under a name of its own here.
+run_site = test_run.site
+
+
 @pytest.fixture
-def site(tmp_path: Path) -> Site:
-    site = Site(tmp_path)
-    site.deployer(below="open('imported', 'w').close()\n")
-    return site
+def site(run_site: Site) -> Site:
+    run_site.deployer(below="open('imported', 'w').close()\n")
+    return run_site
 
 
 def manage(
     site: Site, *passed: str, apps: tuple[str, ...] = (DESK,)
 ) -> subprocess.CompletedProcess[str]:
     return site.neolith("manage", *apps, "--settings", "deployer", "--", *passed)
+
+
+def migrated(site: Site) -> bool:
+    """Whether anything made the database of ``desk``."""
+    return (site.root / "desk.sqlite3").exists()
 
 
 def imported(site: Site) -> bool:
@@ -254,7 +263,7 @@ def test_migrate_is_not_passed_on(site: Site, more: list[str]) -> None:
     assert (ran.returncode, ran.stdout) == (2, "")
     assert ran.stderr.splitlines()[-1] == f"neolith manage: error: {_NO_MIGRATE}"
     assert not imported(site)
-    assert not site.database("desk").exists()
+    assert not migrated(site)
 
 
 class _Read(Exception):
@@ -374,7 +383,7 @@ def test_django_s_deploy_checks_run(site: Site) -> None:
     ran = manage(site, "check", "--deploy")
     assert ran.returncode == 0, ran.stderr
     assert "(security.W" in ran.stderr
-    assert not site.database("desk").exists()
+    assert not migrated(site)
 
 
 @pytest.mark.spec("APP-23")
