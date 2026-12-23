@@ -5,12 +5,12 @@ A host is named by two things: the import paths of its apps, and the
 deployer's module, which holds the deployer's names, ``NEOLITH`` among them,
 and neither calls ``build_settings`` nor reads a setting. ``neolith run``,
 ``neolith migrate``, ``neolith check`` and ``neolith manage`` take both from
-their arguments;
-``neolith.wsgi`` and ``neolith.asgi`` take them from ``NEOLITH_APPS`` and
-``NEOLITH_SETTINGS``. ``set_up`` builds the same host for each: it imports
-the module, runs the builder for a closed host, configures Django's settings
-and loads the apps. ``neolith manage`` calls ``configure``, which stops before
-the apps, because the dispatcher it hands its command to loads them itself.
+their arguments; ``neolith.wsgi`` and ``neolith.asgi`` take them from
+``NEOLITH_APPS`` and ``NEOLITH_SETTINGS``. ``set_up`` builds the same host for
+each: it imports the module, runs the builder for a closed host, configures
+Django's settings and loads the apps. ``neolith manage`` calls ``configure``,
+which stops before the apps, because the dispatcher it hands its command to
+loads them itself.
 
 ``application`` is what the two server modules bind. In order, it raises a
 failure kept from an earlier import; it refuses an import from a module of a

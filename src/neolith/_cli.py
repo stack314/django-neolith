@@ -374,8 +374,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _manage(arguments, passed)
         return _migrate(arguments)
     except (ImproperlyConfigured, CommandError) as refusal:
-        if arguments.command == "manage" and isinstance(refusal, CommandError):
-            # Django lets this one out for --traceback only.
+        from django.apps import apps
+
+        if (
+            arguments.command == "manage"
+            and isinstance(refusal, CommandError)
+            and apps.ready
+        ):
+            # A command raised it: Django lets it out for --traceback only.
             raise
         _report(refusal, log.printed)
         return 1

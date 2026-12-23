@@ -358,6 +358,15 @@ def test_django_s_traceback_option_prints_the_traceback(site: Site) -> None:
     assert ran.stderr.endswith("CommandError: it failed\n")
 
 
+def test_a_command_error_from_an_app_that_loads_is_a_refusal(site: Site) -> None:
+    """No command ran yet, so it is printed as ``neolith migrate`` prints it."""
+    raised = "raise __import__('django').core.management.CommandError('from the app')"
+    apps = tools(site, ready=raised)
+    ran = manage(site, "check", apps=apps)
+    assert (ran.returncode, ran.stdout) == (1, "")
+    assert ran.stderr == "neolith: from the app\n"
+
+
 def test_a_command_nobody_has_is_django_s_to_refuse(site: Site) -> None:
     """A closed host installs no ``auth``, so it has no such command. The hint
     names a line that can be typed."""

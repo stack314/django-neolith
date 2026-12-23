@@ -289,7 +289,7 @@ Without it, most of them end in Django's error for a blank `default`, "settings.
 - `createcachetable <table>` takes `--database <label>`, exits with 0 and creates no table: a cache table is not one of the app's own.
 - `squashmigrations <label> <migration>` on Django 5.2 reads `default` and takes no `--database`. Later releases read no database, and it works.
 
-**`test`** runs in one process. With `--parallel` it also runs where worker processes are forked; where they are started another way, as by default on macOS and Windows, and on Python 3.14 and later, they have no settings. On Django 6.1 the run then fails; on Django 5.2 it does not end and has to be stopped. A suite that runs in parallel there, or under pytest-django, uses a settings module.
+**`test`** needs each `TestCase` to name the databases it uses, as in `databases = {"<label>"}`: Django's own default is `default`, which this host does not have, so a class that names none fails. It runs in one process. With `--parallel` it also runs where worker processes are forked; where they are started another way, as by default on macOS and Windows, and on Python 3.14 and later, they have no settings. On Django 6.1 the run then fails; on Django 5.2 it does not end and has to be stopped. A suite that runs in parallel there, or under pytest-django, uses a settings module.
 
 **Before deployment**, run two checks. The first is neolith's boundary check, described next; the second is Django's own, with the settings that matter in production and neolith's warnings, such as `neolith.W006`:
 
