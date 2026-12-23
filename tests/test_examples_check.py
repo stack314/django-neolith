@@ -163,8 +163,8 @@ def test_the_lending_host_names_the_catalog_address_when_it_is_missing(
     assert env["EXAMPLE_LENDING_SECRET"] not in _printed(done)
 
 
-# docs/releasing.md, the version pull request: the words and the version the
-# runbook's `git grep` searches for. The example's guide names none.
+# The words and the version a release's version pull request searches for
+# and updates. The example's guide names none.
 _VERSION_WORDS = re.compile(
     r"(?<!\w)(alpha|beta|--pre|no release yet|Development Status|draft 0\.1)"
     r"(?!\w)",
