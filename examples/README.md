@@ -103,6 +103,23 @@ neolith run lending --settings hosts.front --bind 127.0.0.1:8000
 
 It answers through B, and so does C.
 
+## Testing lending without catalog
+
+`lending_tests/` tests lending's views with no catalog app and no database. Its settings module hosts lending beside a stand-in, a small app that provides `catalog.v1` with answers the tests pick. With `pytest` and `pytest-django` installed, run it from this directory:
+
+```
+python -m pytest
+```
+
+To test an app of your own this way, copy four things:
+
+- `lending_tests/catalog/`, the stand-in: an app that declares the contract in `provides`, and a class that implements it. It imports `catalog.contracts` and nothing else of catalog, as lending does.
+- `lending_tests/settings.py`, the host for the tests, which ends with a call of `build_settings`.
+- `lending_tests/conftest.py`, which calls `neolith.testing.boot()` once, before the first request. A host whose apps have a database needs it.
+- `pytest.ini`, which names the settings module.
+
+A stand-in can end a call with any error kind the contract admits except `unavailable` and `timeout`. Only a host or a transport produces those two; raised by a stand-in, either reaches lending as `internal`. To see lending answer 503, stop catalog in the detached part above.
+
 ## What the example leaves out
 
 - A host never calls catalog both in-process and remotely: it hosts it or lists a provider for it, not both.
