@@ -465,12 +465,6 @@ hypothesis==6.171.0 \
     --hash=sha256:f03cff7425141de8244075d02cae9dbbaa73b38073e478a3898a8dc77cc839a3 \
     --hash=sha256:f454d0fbd4a909142914af4906f57ba5b76491e67f43b2df9088dab0158d5c08 \
     --hash=sha256:fdd7e231fd46656f11eafc516033d22544720d60021d2a6d815b58e8933906bb
-    # via
-    #   django-neolith (pyproject.toml:test)
-    #   hypothesis-jsonschema
-hypothesis-jsonschema==0.23.2 \
-    --hash=sha256:43a5f21c67f7cdccd6e3e0d1300cb5261bede6c046e3eff8a73c094b4afdf761 \
-    --hash=sha256:7f591c2534830919342474c4adebb03c19879cdad9a7cb44d4c9d9da45dcdae3
     # via django-neolith (pyproject.toml:test)
 idna==3.22 \
     --hash=sha256:136575f565152762663bf6bd8c7f11b78fc2e31c9b7bc2305c5a7bc61b7788ed \
@@ -483,9 +477,7 @@ iniconfig==2.3.1 \
 jsonschema==4.26.0 \
     --hash=sha256:0c26707e2efad8aa1bfc5b7ce170f3fccc2e4918ff85989ba9ffa9facb2be326 \
     --hash=sha256:d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce
-    # via
-    #   django-neolith (pyproject.toml:test)
-    #   hypothesis-jsonschema
+    # via django-neolith (pyproject.toml:test)
 jsonschema-specifications==2025.9.1 \
     --hash=sha256:98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe \
     --hash=sha256:b540987f239e745613c7a9176f3edb72b832a4ac465cf02712288397832b5e8d

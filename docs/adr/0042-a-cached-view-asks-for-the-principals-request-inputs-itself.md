@@ -1,11 +1,12 @@
 # 0042. The host does not guard or report a view-level cache; a view whose page the principal may shape asks for the backends' request inputs itself, with `vary_on_principal`
 
-- **Status:** Proposed
+- **Status:** Accepted
+- **Accepted:** 2026-12-23
 - **Date:** 2026-12-22
 - **Narrows:** [0023](0023-a-request-principal-comes-from-ordered-backends.md) (two sentences of Decision 6 and two of the record's consequences; Decision 4 here). When this record is accepted, 0023 gains `Narrowed by 0042 (Decision 4)` under its status (D2); nothing else in it changes.
 - **Leaves unchanged:** APP-60; the principal middleware and its response phase; every key of `NEOLITH`; every check id and every finding of `neolith check`, so `neolith.W106` stays unassigned; every byte of a response from a view that does not use the new decorator. One requirement changes its words, APP-61, one is added, and one sentence of spec 05's prose changes (Decision 5).
 
-The requirement this record adds is named `APP-new-r1` until the pull request that adds it numbers it (P5). In this record, a *view-level cache* is a cache that stores a view's response at the view, before any middleware's response phase; Django's `cache_page` is the one Django ships.
+The requirement this record adds is APP-72, numbered by the pull request that added it (P5). In this record, a *view-level cache* is a cache that stores a view's response at the view, before any middleware's response phase; Django's `cache_page` is the one Django ships.
 
 ## Context
 
@@ -108,7 +109,7 @@ The cost: nothing prompts the author. A view under a view-level cache whose page
   - It does not see a session that ends on the server. A request with that session's cookie gets the stored page until the entry expires, as under every cache that keys on `Vary`.
   - It adds what the backends declare. A header a backend reads and does not declare is not among the names, here as in the middleware's patch (0023 Decision 3).
 - **Views.** A sync view stays sync and an async view stays a coroutine function. A class-based view takes it through `method_decorator`, as it takes Django's.
-- **Where it goes.** Inside the view-level cache: `cache_page(60)(vary_on_principal(view))`. Placed outside, the cache has stored before it runs (the trial's third row). The host cannot check the order.
+- **Where it goes.** Inside the view-level cache: `cache_page(60)(vary_on_principal(view))`. Placed outside, the cache has stored a plain response before it runs (the trial's third row); a response rendered after the view returns still gets the names, because `cache_page` puts its store off until then. The host cannot check the order.
 
 The host notes change with it. A view under `cache_page` whose page the principal may shape uses `vary_on_principal` inside `cache_page`, or is not cached there; a view that logs a user in is not cached there with it either. `vary_on_headers("Authorization", "Cookie")` adds the same names in a host whose backends declare those two, as the Django-user backend does, and leaves a name out in a host whose backends declare another.
 
@@ -138,11 +139,11 @@ Four sentences of 0023 are narrowed. Decision 6's step 3, "When no search starte
 
 Spec 05, under *A request's principal*. One requirement changes its words, and one is added after it:
 
-> **APP-61.** A host MUST NOT add to the `Vary` header of a response when no search has started for its request root, unless the code that handles the request asked for the names (APP-new-r1).
+> **APP-61.** A host MUST NOT add to the `Vary` header of a response when no search has started for its request root, unless the code that handles the request asked for the names (APP-72).
 
-> **APP-new-r1.** When the code that handles a request asks for them on a response it produces, a host MUST add the names of APP-60 to that response's `Vary` header at the point where the code asks, whether or not a search has started for the request root, or make the header `*` as APP-60 says.
+> **APP-72.** When the code that handles a request asks for them on a response it produces, a host MUST add the names of APP-60 to that response's `Vary` header at the point where the code asks, whether or not a search has started for the request root, or make the header `*` as APP-60 says.
 
-The paragraph after them ends: "A cache placed inside the host, between the code that handles the request and the point where the host adds the names, stores a response before they are added; the host cannot reach it." One sentence is added to it: "Code whose response such a cache stores, and whose response the principal may shape, asks for the names itself (APP-new-r1)."
+The paragraph after them ends: "A cache placed inside the host, between the code that handles the request and the point where the host adds the names, stores a response before they are added; the host cannot reach it." One sentence is added to it: "Code whose response such a cache stores, and whose response the principal may shape, asks for the names itself (APP-72)."
 
 APP-60 does not change, and nothing is withdrawn. Both requirements join draft 0.1 of the specification, the version it is at. No case is added to the neutral case files, which hold contract cases; django-neolith's own tests cite the two IDs (Decision 6).
 
@@ -152,9 +153,9 @@ For the build pull request. Each case on the test host runs on WSGI and ASGI.
 
 - **As plain functions, with a union given and no host:** the names are added and a name already present is kept as written; an empty union adds nothing; `("*",)` gives `Vary: *`, and a toy view under `cache_page` with it is run for every request. A toy view under `cache_page` with `("x-user",)`, a header Django adds to no `Vary` itself, never shares an entry between two values or between a value and none, and a repeat is served from the cache.
 - **On the test host**, whose union is `authorization` and `cookie`, with a sync and an async view under `cache_page` with `vary_on_principal` inside:
-  - two logged-in users, each with their own session cookie, and a request with no cookie never share an entry, and a user's second request is served from the cache with the names on it (APP-new-r1);
+  - two logged-in users, each with their own session cookie, and a request with no cookie never share an entry, and a user's second request is served from the cache with the names on it (APP-72);
   - the same for a class-based view through `method_decorator`, and for a template response whose rendering makes the root's first call;
-  - a decorated view that makes no call returns the names, and no search starts: the session is not read (APP-new-r1, APP-57);
+  - a decorated view that makes no call returns the names, and no search starts: the session is not read (APP-72, APP-57);
   - an undecorated view that makes no call gets no `Vary` from the host (APP-61, as today).
 - **No host:** a decorated view called while no set-up has passed raises `neolith.UsageError`.
 - **Which app (Decision 3):** a decorated view of a hosted app serves as that app; a decorated project view in no app has no calling app, and `neolith.W102` reports it at the same place as without the decorator.
@@ -180,7 +181,7 @@ Follows principles 1 (*the app over the project*), 3 (*configuration over code c
 
 One pull request into `release/0.2.0`.
 
-1. **`feat: add vary_on_principal for a view under a view-level cache`.** Decisions 2 to 6, with APP-61 changed and APP-new-r1 numbered there. Files:
+1. **`feat: add vary_on_principal for a view under a view-level cache`.** Decisions 2 to 6, with APP-61 changed and APP-72 numbered there. Files:
    - `src/neolith/principals.py` (the decorator, and its name in `__all__`), `src/neolith/_principal.py` (the patch as a plain function of a union and a response, if the decorator and the middleware are to share it) and `src/neolith/_serving.py` (Decision 3);
    - `spec/05-app-declaration.md` (Decision 5);
    - `docs/django-host.md`: the cache sentences of *The principal middleware*, with the view that logs a user in; in *A wrapper's own code* and *Wrappers*, the library's own wrapper as the exception of Decision 3; in *Principal and `Vary`*, "a response whose root started none gains nothing", which holds for the middleware's patch and not for a decorated view; and the conformance cases, where "a page that makes no connector call gets no `Vary` from the host" is about a page that did not ask. The limits page's line too, if that page has merged by then;

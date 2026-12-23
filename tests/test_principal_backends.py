@@ -9,6 +9,7 @@ Django's middleware chain are in ``test_request_principal.py``.
 
 import asyncio
 import dataclasses
+import inspect
 import logging
 import threading
 import time
@@ -16,6 +17,7 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
+import django
 import pytest
 from asgiref.sync import async_to_sync, sync_to_async
 from django.contrib.auth import get_user_model
@@ -27,6 +29,7 @@ from django.http import HttpRequest, HttpResponse, StreamingHttpResponse
 from django.middleware.cache import FetchFromCacheMiddleware, UpdateCacheMiddleware
 from django.test import RequestFactory, override_settings
 from django.test.utils import isolate_apps
+from django.views.decorators.cache import cache_page
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -34,7 +37,12 @@ from neolith import CredentialRefused, Principal, _checks, _principal
 from neolith._context import principal_form, read_principal
 from neolith._principal import Built, Resolution, build, search, shape_problems
 from neolith.middleware import afinish, finish
-from neolith.principals import DjangoUserBackend, PrincipalBackend, key_problem
+from neolith.principals import (
+    DjangoUserBackend,
+    PrincipalBackend,
+    key_problem,
+    vary_on_principal,
+)
 from neolith.principals import order_problems as user_order_problems
 from tests import host_apps
 from tests.hosting import in_built_host
@@ -592,6 +600,205 @@ def test_a_root_whose_search_never_started_gains_no_vary() -> None:
     response = HttpResponse()
     finish(held, response)
     assert "Vary" not in response.headers
+
+
+# The names added at the view (ADR 0042 Decision 2)
+
+
+@pytest.mark.spec("APP-60", "APP-72")
+@pytest.mark.parametrize(
+    ("before", "union", "after"),
+    [
+        (None, ("authorization", "cookie"), "authorization, cookie"),
+        ("Cookie", ("authorization", "cookie"), "Cookie, authorization"),
+        ("Accept-Language", ("x-user",), "Accept-Language, x-user"),
+        (None, (), None),
+        ("Cookie", (), "Cookie"),
+        (None, ("*",), "*"),
+        ("Cookie", ("*",), "*"),
+        ("*", ("x-user",), "*"),
+    ],
+)
+def test_a_union_is_added_to_the_names_already_there(
+    before: str | None, union: tuple[str, ...], after: str | None
+) -> None:
+    response = HttpResponse()
+    if before is not None:
+        response.headers["Vary"] = before
+    _principal.add_vary(response, union)
+    assert response.headers.get("Vary") == after
+
+
+def _toy(union: tuple[str, ...]) -> tuple[Callable[..., Any], list[str]]:
+    """A page under ``cache_page`` that shows ``X-User``, varied on
+    ``union`` inside the cache; and what it showed, in order."""
+    ran: list[str] = []
+
+    @cache_page(60)
+    def view(request: HttpRequest) -> HttpResponse:
+        ran.append(request.headers.get("X-User", "nobody"))
+        response = HttpResponse(ran[-1])
+        _principal.add_vary(response, union)
+        return response
+
+    return view, ran
+
+
+@pytest.mark.spec("APP-72")
+@pytest.mark.parametrize(
+    ("union", "runs"),
+    [(("x-user",), ["nobody", "a", "b"]), (("*",), ["nobody", "a", "b"] * 2)],
+)
+def test_a_cache_at_the_view_keeps_the_values_of_a_declared_header_apart(
+    union: tuple[str, ...], runs: list[str]
+) -> None:
+    """``x-user`` is a header Django adds to no ``Vary`` itself. A repeat is
+    served from the cache; with ``*`` nothing is stored."""
+    view, ran = _toy(union)
+    cache.clear()
+    for _ in range(2):
+        for name in ("nobody", "a", "b"):
+            headers = {} if name == "nobody" else {"X-User": name}
+            response = view(RequestFactory().get("/toy/", headers=headers))
+            assert response.content == name.encode()
+            assert response.headers["Vary"] == union[0]
+    cache.clear()
+    assert ran == runs
+
+
+def test_two_declared_headers_run_together_in_the_cache_before_django_6_1() -> None:
+    """Pins what the host cannot keep: before 6.1, Django joins the values of
+    the headers with nothing between them in a stored page's key (ticket
+    37101). When it fails, the host notes and the limits page are read again.
+    """
+    ran: list[tuple[str, str]] = []
+
+    @cache_page(60)
+    def view(request: HttpRequest) -> HttpResponse:
+        ran.append((request.headers["X-Tenant"], request.headers["X-User"]))
+        response = HttpResponse()
+        _principal.add_vary(response, ("x-tenant", "x-user"))
+        return response
+
+    cache.clear()
+    for tenant, user in (("1", "11"), ("11", "1"), ("1", "11")):
+        headers = {"X-Tenant": tenant, "X-User": user}
+        view(RequestFactory().get("/toy/", headers=headers))
+    cache.clear()
+    apart = [("1", "11"), ("11", "1")]
+    assert ran == (apart if django.VERSION >= (6, 1) else apart[:1])
+
+
+@pytest.mark.parametrize("union", [("x-user",), ("*",)])
+def test_one_declared_header_runs_together_with_the_one_django_adds(
+    union: tuple[str, ...],
+) -> None:
+    """The same before 6.1 with one declared header: Django adds
+    ``Authorization`` to ``Vary`` itself when the request has one, and the
+    client chooses its value. A backend that declares ``*`` there is safe.
+    """
+    view, ran = _toy(union)
+    cache.clear()
+    for headers in (
+        {"X-User": "ab"},
+        {"X-User": "b", "Authorization": "any"},
+        {"X-User": "b", "Authorization": "a"},
+    ):
+        response = view(RequestFactory().get("/toy/", headers=headers))
+    cache.clear()
+    apart = django.VERSION >= (6, 1) or union == ("*",)
+    assert ran == (["ab", "b", "b"] if apart else ["ab", "b"])
+    assert response.content == (b"b" if apart else b"ab")
+
+
+@pytest.mark.spec("APP-72")
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_a_decorated_view_reads_the_host_s_union_each_time_it_runs(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Never when it is decorated; and it asks no backend."""
+    from neolith import _host
+
+    host = _host._current()
+    assert host is not None
+
+    def view(request: HttpRequest) -> HttpResponse:
+        return HttpResponse()
+
+    async def aview(request: HttpRequest) -> HttpResponse:
+        return HttpResponse()
+
+    decorated = vary_on_principal(view)
+    adecorated = vary_on_principal(aview)
+    assert not inspect.iscoroutinefunction(decorated)
+    assert inspect.iscoroutinefunction(adecorated)
+    backends = [
+        Fixed(answer=RuntimeError("asked"), inputs=inputs)
+        for inputs in (("x-user",), ("x-other", "cookie"), ("*",), ())
+    ]
+    for backend in backends:
+        found = built(backend)
+        changed = dataclasses.replace(
+            host, principals=found, vary=_principal.vary_of(found)
+        )
+        monkeypatch.setattr(_host, "_current", lambda changed=changed: changed)
+        request = RequestFactory().get("/")
+        response = (
+            decorated(request) if mode == "sync" else asyncio.run(adecorated(request))
+        )
+        assert response.headers.get("Vary", "") == ", ".join(backend.request_inputs)
+        assert backend.calls == 0
+
+
+_BEFORE_SET_UP = """
+import asyncio
+
+import django
+from django.http import HttpRequest, HttpResponse
+
+from neolith import UsageError
+from neolith.principals import vary_on_principal
+
+ran = []
+
+@vary_on_principal
+def view(request):
+    ran.append("sync")
+    return HttpResponse()
+
+@vary_on_principal
+async def aview(request):
+    ran.append("async")
+    return HttpResponse()
+
+def both():
+    for call in (view, lambda request: asyncio.run(aview(request))):
+        try:
+            print(call(HttpRequest()).headers.get("Vary"))
+        except UsageError as error:
+            print(error)
+    print(ran)
+
+both()
+django.setup()
+both()
+"""
+
+
+@pytest.mark.spec("APP-72")
+def test_a_decorated_view_called_before_set_up_is_a_usage_error() -> None:
+    """The test host is set up when the suite starts, so the state before
+    set-up is met in a process of its own."""
+    deployer = {"NEOLITH": host_apps.SERVED, "MIDDLEWARE": host_apps.MIDDLEWARE}
+    lines = in_built_host(_BEFORE_SET_UP, host_apps.HOSTED, deployer).splitlines()
+    refusal = "vary_on_principal: the host is not set up, so the request inputs"
+    assert [line.startswith(refusal) for line in lines[:2]] == [True, True]
+    assert lines[2:] == [
+        "[]",
+        "authorization, cookie",
+        "authorization, cookie",
+        "['sync', 'async']",
+    ]
 
 
 @pytest.mark.spec("APP-54", "APP-55")

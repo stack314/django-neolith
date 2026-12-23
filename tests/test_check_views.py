@@ -17,9 +17,10 @@ app, the project in no app, a library, Django's generic and plain views,
 bound method, a callable instance, a class), under every sequence
 of up to two wrappers (none, ``functools.wraps`` and ``wraps(assigned=())``
 in a library, ``partial``, Django's ``csrf_exempt``, contrib's
-``login_required``, and a wrapper of the project's, of the hosted app's and
-of the undeclared app's). Only a view that serves as no app and runs the
-project's own code is reported.
+``login_required``, neolith's ``vary_on_principal`` (ADR 0042 Decision 3),
+and a wrapper of the project's, of the hosted app's and of the undeclared
+app's). Only a view that serves as no app and runs the project's own code
+is reported.
 
 Beside the matrix, each guard of the rule has a fixture that fails when the
 guard is deleted or loosened: the walk's bounds, cycle set and reads
@@ -142,6 +143,7 @@ import site_views
 import vendorlib.views
 import vendorlib.wrap
 from legacy import views as legacy_views
+from neolith.principals import vary_on_principal
 from shop import views as shop_views
 
 BASES = {}
@@ -170,6 +172,7 @@ LAYERS = {
     "partial": functools.partial,
     "django": csrf_exempt,
     "contrib": login_required,
+    "neolith": vary_on_principal,
     "project": site_views.wrap,
     "hosted": shop_views.wrap,
     "legacy": legacy_views.wrap,
@@ -997,6 +1000,7 @@ _LAYERS: Final = (
     "partial",
     "django",
     "contrib",
+    "neolith",
     "project",
     "hosted",
     "legacy",
@@ -1030,7 +1034,8 @@ _WRAPPER: Final = ("    @functools.wraps(view)", "site_views.wrap.<locals>.wrapp
 def _served_as(layers: tuple[str, ...], base: str) -> str | None:
     """The app a composed view serves as, from the inside out: a wrapper of
     an app's is the code it wraps when that is a hosted app's, and its own
-    app's code otherwise; any other wrapper only wraps.
+    app's code otherwise; any other wrapper, neolith's own included, only
+    wraps.
     """
     label = _BASE_APP[base.partition("-")[0]]
     for layer in reversed(layers):
