@@ -1053,7 +1053,7 @@ def test_the_deadline_cuts_a_drip(
     drops: bytes,
 ) -> None:
     read: list[float] = []
-    monkeypatch.setattr(_http, "_now", lambda: now() - read[0] if read else 0.0)
+    monkeypatch.setattr(_http, "_now", lambda: now() - read[0] if read else -10.0)
     pool, _ = provide(drip(head, drops, read))
     error = fails(pool, deadline=0.3)
     assert (error.kind, error.message, error.phase) == ("timeout", _LATE, "reading")
