@@ -127,10 +127,10 @@ _REACHED: dict[str, tuple[object, list[Callable[[Any], bool]]]] = {
     "date": (
         date,
         [
-            lambda v: v.year < 1000,
-            lambda v: v.year >= 2000,
-            lambda v: v.month == 1,
-            lambda v: v.month > 1,
+            lambda v: v < "1000",
+            lambda v: v >= "2000",
+            lambda v: v[5:7] == "01",
+            lambda v: v[5:7] > "01",
         ],
     ),
     "text": (str, [lambda v: v == "", lambda v: len(v) > 3, lambda v: not v.isascii()]),
