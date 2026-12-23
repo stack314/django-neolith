@@ -105,6 +105,48 @@ def test_each_group_page_documents_its_names_by_their_public_path() -> None:
     )
 
 
+def test_the_server_modules_are_described_without_being_imported() -> None:
+    """Importing either builds a host (ADR 0041 Decision 2), so the page holds
+    what their source says."""
+    modules = [f"neolith.{name}" for name in docs.SERVER_MODULES]
+    assert modules == ["neolith.wsgi", "neolith.asgi"]
+    page, problems = docs.serving_page(neolith)
+    assert problems == []
+    assert docs.api_pages(neolith)[0]["reference/api/serving.md"] == page
+    assert not set(modules) & set(sys.modules)
+    records = citations.Records(ROOT)
+    assert [c for c in citations.find(page) if records.problem(c) is not None] == []
+    for module, handler in zip(modules, ("WSGIHandler", "ASGIHandler"), strict=True):
+        entry = page.split(f".. py:module:: {module}\n", 1)[1].split("```", 1)[0]
+        source = (ROOT / "src" / f"{module.replace('.', '/')}.py").read_text("utf-8")
+        assert f"\n{ast.get_docstring(ast.parse(source))}\n" in entry
+        described = entry.split(".. py:data:: application\n", 1)[1]
+        assert f"``{handler}``" in described
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "application = 1\n",
+        '"A docstring."\napplication = 1\n',
+        "#: A comment.\napplication = 1\n",
+    ],
+    ids=["neither", "no comment", "no docstring"],
+)
+def test_a_server_module_that_says_nothing_is_a_problem(
+    tmp_path: Path, source: str
+) -> None:
+    package = types.ModuleType("neolith")
+    package.__file__ = str(tmp_path / "__init__.py")
+    (tmp_path / "wsgi.py").write_text(source, encoding="utf-8")
+    page, problems = docs.serving_page(package)
+    assert "py:module" not in page
+    assert [said.split("(")[0] for said in problems] == [
+        "neolith.wsgi: cannot be documented: ValueError",
+        "neolith.asgi: cannot be documented: FileNotFoundError",
+    ]
+
+
 def test_the_requirement_index_lists_every_requirement_with_its_anchor() -> None:
     records = citations.Records(ROOT)
     page, problems = docs.requirements_page(ROOT / "spec", docs.mirror_table(ROOT))
@@ -796,6 +838,7 @@ def test_staging_writes_every_mirrored_and_generated_page(tmp_path: Path) -> Non
         assert (source / staged).is_file(), staged
     for slug in docs.API_GROUPS:
         assert (source / "reference" / "api" / f"{slug}.md").is_file()
+    assert (source / "reference" / "api" / "serving.md").is_file()
     assert (source / "reference" / "requirements.md").is_file()
     assert (source / "index.md").is_file()
     assert not (source / "conf.py").exists()

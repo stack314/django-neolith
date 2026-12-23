@@ -28,7 +28,9 @@ it, and inside the repository must sit under ``build/``.
   the source's target leads to, or the file is left out. A link to a path
   that does not exist is a problem;
 - the API reference, one page per group of ``API_GROUPS``, which must name
-  each name of ``neolith.__all__`` but ``__version__`` exactly once;
+  each name of ``neolith.__all__`` but ``__version__`` exactly once, and one
+  for the modules of ``SERVER_MODULES``, whose source is read and never
+  imported;
 - the index of requirement IDs, read with ``scripts/spec_trace.py``, whose
   problems are reported too.
 
@@ -82,6 +84,7 @@ checks them: each file is there, each redirect line is valid, each URL of
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import functools
 import hashlib
@@ -97,6 +100,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import textwrap
 import tomllib
 import urllib.parse
 import urllib.request
@@ -153,6 +157,12 @@ API_GROUPS: dict[str, tuple[str, str, tuple[str, ...]]] = {
         ),
     ),
 }
+
+#: The modules a WSGI or ASGI server imports (ADR 0041 Decision 2). Importing
+#: one builds a host, so the reference describes each from its source: its
+#: docstring, and the ``#:`` comment of its one name.
+SERVER_MODULES = ("wsgi", "asgi")
+_SERVED = "application"
 
 #: Inventories for intersphinx: the docs each one belongs to, and its file.
 INVENTORIES = {
@@ -719,7 +729,8 @@ def _directive(package: object, name: str) -> str:
 
 
 def api_pages(package: object) -> tuple[dict[str, str], list[str]]:
-    """The reference pages: one per group, then the index of groups.
+    """The reference pages: one per group, one for the server modules, then
+    the index of them.
 
     A group page documents only the names that are public and that the
     package defines, so a problem with one name is reported and the rest of
@@ -745,12 +756,58 @@ def api_pages(package: object) -> tuple[dict[str, str], list[str]]:
         pages[f"reference/api/{slug}.md"] = (
             f"# {title}\n\n{intro}\n\n```{{eval-rst}}{body}```\n"
         )
-    entries = "\n".join(f"{slug}" for slug in API_GROUPS)
+    pages["reference/api/serving.md"], unread = serving_page(package)
+    problems += unread
+    entries = "\n".join([*API_GROUPS, "serving"])
     pages["reference/api/index.md"] = (
-        "# API\n\nEvery name the `neolith` package exports, by group.\n\n"
+        "# API\n\nEvery name the `neolith` package exports, by group, and the "
+        "modules a WSGI or ASGI server imports.\n\n"
         f"```{{toctree}}\n:maxdepth: 1\n\n{entries}\n```\n"
     )
     return pages, problems + group_problems(public)
+
+
+def serving_page(package: object) -> tuple[str, list[str]]:
+    """The reference page of ``SERVER_MODULES``, read from their source.
+
+    Args:
+        package: The ``neolith`` package.
+
+    Returns:
+        The page, and one line per module that cannot be described.
+    """
+    page = (
+        "# Serving\n\nThe modules a WSGI or ASGI server imports to serve a host "
+        "named by its apps (ADR 0041).\n"
+    )
+    problems = []
+    for name in SERVER_MODULES:
+        path = f"neolith.{name}"
+        try:
+            source = Path(vars(package)["__file__"]).with_name(f"{name}.py")
+            docstring, comment = _described(source.read_text(encoding="utf-8"))
+        except Exception as error:  # reported, and the rest built
+            problems.append(f"{path}: cannot be documented: {error!r}")
+            continue
+        page += (
+            f"\n## `{path}`\n\n```{{eval-rst}}\n.. py:module:: {path}\n\n"
+            f"{docstring}\n\n.. py:data:: {_SERVED}\n\n"
+            f"{textwrap.indent(comment, '   ')}\n```\n"
+        )
+    return page, problems
+
+
+def _described(source: str) -> tuple[str, str]:
+    """A module's docstring, and the ``#:`` comment above ``application``.
+
+    Raises:
+        ValueError: The module has no docstring, or the name no comment.
+    """
+    docstring = ast.get_docstring(ast.parse(source))
+    comment = re.search(rf"((?:^#:.*\n)+){_SERVED}\b", source, re.MULTILINE)
+    if docstring is None or comment is None:
+        raise ValueError(f"no docstring, or no #: comment above {_SERVED}")
+    return docstring, re.sub(r"^#: ?", "", comment[1], flags=re.MULTILINE).rstrip()
 
 
 def requirements_page(

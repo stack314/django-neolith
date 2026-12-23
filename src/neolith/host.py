@@ -23,8 +23,9 @@ __all__ = ["build_settings"]
 
 _LOCK: Final = threading.Lock()
 _refused: BaseException | None = None
-# The deployer's module the command line is importing, if it is: a call of
-# the builder meanwhile comes from a module of the other kind.
+# The deployer's module that the set-up of a host named by its apps is
+# importing, if it is: a call of the builder meanwhile comes from a module of
+# the other kind.
 _importing: str | None = None
 
 
@@ -67,8 +68,9 @@ def build_settings(apps: list[str], deployer: dict[str, Any]) -> dict[str, Any]:
 
 @contextlib.contextmanager
 def _deployer_import(name: str) -> Iterator[None]:
-    """While the command line imports the deployer's module ``name``, refuse
-    every call of the builder (ADR 0022, the command line's row).
+    """While the set-up of a host named by its apps imports the deployer's
+    module ``name``, refuse every call of the builder (ADR 0022, the command
+    line's row).
     """
     global _importing
     _importing = name
@@ -79,8 +81,8 @@ def _deployer_import(name: str) -> Iterator[None]:
 
 
 def _build(apps: object, deployer: object, *, closed: bool) -> dict[str, Any]:
-    """``build_settings``, and the entry of the command line, whose host is
-    ``closed`` (ADR 0022 Decision 4).
+    """``build_settings``, and the entry of a host named by its apps, which is
+    ``closed`` (ADR 0041 Decision 1).
     """
     global _refused
     from django.core.exceptions import ImproperlyConfigured

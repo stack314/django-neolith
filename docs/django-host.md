@@ -1,6 +1,6 @@
 # Django host notes
 
-These notes are django-neolith's implementation documentation, not part of any decision. They record how the host meets the request-root rules of [ADR 0017](adr/0017-call-context-explicit-at-the-action-ambient-for-propagation.md) Decision 4 on Django 5.2, and how it serves and makes calls over HTTP under [ADR 0011](adr/0011-the-host-serves-contract-endpoints-itself.md), [ADR 0014](adr/0014-pluggable-connector-transports.md), [ADR 0027](adr/0027-a-caller-backend-names-the-calling-app-over-http.md) and [ADR 0028](adr/0028-the-http-transport-uses-the-standard-library-only.md), with the edge cases found in review. Where these notes and a record differ, the record governs. [Limits](site/limits.md) lists what the host does not do, one line per limit.
+These notes are django-neolith's implementation documentation, not part of any decision. They record how the host meets the request-root rules of [ADR 0017](adr/0017-call-context-explicit-at-the-action-ambient-for-propagation.md) Decision 4 on Django 5.2, and how it serves and makes calls over HTTP under [ADR 0011](adr/0011-the-host-serves-contract-endpoints-itself.md), [ADR 0014](adr/0014-pluggable-connector-transports.md), [ADR 0027](adr/0027-a-caller-backend-names-the-calling-app-over-http.md) and [ADR 0028](adr/0028-the-http-transport-uses-the-standard-library-only.md), with the edge cases found in review. [Serving in production](#serving-in-production) shows how a host named by its apps is served ([ADR 0041](adr/0041-a-host-named-by-its-apps-is-served-and-managed-without-a-settings-module.md)). Where these notes and a record differ, the record governs. [Limits](site/limits.md) lists what the host does not do, one line per limit.
 
 ## Request roots
 
@@ -183,6 +183,51 @@ A call that is not moved ends with that attempt's outcome. When less than 1 ms i
 - not moved, no time left: `... was unavailable, and the call's deadline left under 1 ms to try provider 2 at <origin> (trace <trace>)`.
 
 A call whose first attempt succeeds, a call whose last entry fails, and every call under `single` log nothing new. No line holds a key, a token, a principal, `tracestate` or a refused value; the trace identifier ties a call's lines together.
+
+## Serving in production
+
+`neolith run` is a development server. In production the host is served by any WSGI or ASGI server, in one of two forms:
+
+- **A host named by its apps** ([ADR 0041](adr/0041-a-host-named-by-its-apps-is-served-and-managed-without-a-settings-module.md) Decision 2). The server is given `neolith.wsgi:application` or `neolith.asgi:application`, and two environment variables name the host. No settings module is written for it.
+- **A host built by a settings module**, which ends with `build_settings(...)`. The server is given the project's own `wsgi.py` or `asgi.py`, and `DJANGO_SETTINGS_MODULE` names the module. A host with a `default` database takes this form only.
+
+**The two variables.** `NEOLITH_APPS` holds the import paths of the apps, separated by commas with no space. `NEOLITH_SETTINGS` holds the module that `neolith run` and `neolith migrate` take as `--settings`. The host is the one `neolith run` builds from the same two:
+
+```
+neolith migrate <app> [<app> ...] --settings <module>
+
+export NEOLITH_APPS=<app>,<app>
+export NEOLITH_SETTINGS=<module>
+gunicorn neolith.wsgi:application
+```
+
+- An empty variable counts as not set. `DJANGO_SETTINGS_MODULE` set beside the two is refused, since each names a host.
+- The apps and the module are found on the server's import path, which the two modules do not change. gunicorn and uvicorn look in the working directory; `PYTHONPATH` adds another.
+- The host's log follows the module's `LOGGING`, as under a settings module. The lines `neolith run` prints for it are the command line's own.
+- The address, the number of workers and the static files are the server's to set, as for any Django application. Drain is the server's graceful shutdown: give it a timeout no shorter than `NEOLITH["REQUEST_DEADLINE"]`, such as `--graceful-timeout` for gunicorn and `--timeout-graceful-shutdown` for uvicorn.
+- A server that loads a file and not a name is given a file of the form Django's own `wsgi.py` has:
+
+```python
+import os
+
+os.environ.setdefault("NEOLITH_APPS", "<app>,<app>")
+os.environ.setdefault("NEOLITH_SETTINGS", "<module>")
+
+from neolith.wsgi import application
+```
+
+**One host per process.** The host is built and booted when the module is imported, so import it in a server process only. `neolith.wsgi` and `neolith.asgi` may both be imported in one process, with the same two values, and serve one host. Other values are refused, and so is a process whose Django settings something else configured. A handler built before the server forks its workers serves in each of them.
+
+**A refused host.** A refusal, or an error such as one from an app's `ready()`, leaves the import as an exception, so the server has no application. A failed build is not tried again in that process: a later import of either module raises the first error again, whatever the variables then hold. So the process has to end, and what ends it is the server's to say:
+
+| Server | On a failed import | What to set |
+|---|---|---|
+| gunicorn | A worker that fails before it has booted exits with status 3, and the master then stops the server. | Nothing. |
+| uvicorn, one process | The error ends the process with status 1. | Nothing. |
+| uvicorn with `--workers` above 1 | The parent starts the failed worker again, without end. It stops only for a worker that exits with status 3, and this one exits with 1. | Run one process for each instance, and let the service manager start as many as are needed. |
+| uWSGI | It goes on without an application, and answers every request with 500. | `--need-app`: it exits when no application is loaded. |
+
+This was read in the source of gunicorn 27.0.1 and uvicorn 0.58.0 and in uWSGI's options, and each row was run with a host that Boot refused, with uWSGI 2.0.31. For uWSGI, set `--enable-threads` too: the host reads its schema and resolves the names of remote providers on threads.
 
 ## The check before deployment
 

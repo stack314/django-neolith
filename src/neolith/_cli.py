@@ -17,6 +17,9 @@ which this module is not. The host is closed: it has no ``default``
 database, so it hosts declared apps only, and a battery with tables is
 refused.
 
+The set-up is the one every entry that takes a host's apps and its
+deployer's module shares (``neolith._entry``; ADR 0041 Decision 1).
+
 The phases run in order, and a phase that refuses stops the host before the
 next: the module is imported; the builder runs Declare, Resolve and
 Configure; Django's settings are configured and its apps loaded, which sets
@@ -34,7 +37,6 @@ which exits with the check's status.
 """
 
 import argparse
-import importlib
 import ipaddress
 import logging
 import os
@@ -48,7 +50,7 @@ from typing import Any, Final
 from django.core.exceptions import ImproperlyConfigured
 from django.core.management.base import CommandError
 
-from neolith import __version__, _naming
+from neolith import __version__, _entry, _naming
 
 __all__ = ["main", "parse_bind"]
 
@@ -59,7 +61,6 @@ _LABEL: Final = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 # "ends in a number"), such as 1 or 0x7f.
 _NUMBER: Final = re.compile(r"[0-9]+|0[xX][0-9A-Fa-f]*")
 _SETTINGS: Final = "DJANGO_SETTINGS_MODULE"
-_UNSET: Final = "neolith._unset"
 _SHOWN: Final = 300
 
 
@@ -286,84 +287,10 @@ def _cause(error: BaseException) -> str:
     return _naming.cause(error, _SHOWN + 3)
 
 
-def _set_up(
-    arguments: argparse.Namespace, *, serving: bool, checking: bool = False
-) -> None:
-    """Import the deployer's module, build the settings, configure Django
-    and load its apps. When ``checking``, an error other than a refusal
-    while the apps load, such as the check's refusal of a database
-    connection, is a refusal that names it as the cause.
-    """
-    import django
-    from django.conf import settings
-
-    name: str = arguments.settings
-    # Until settings exist, a read of a setting imports this module, which
-    # raises: Django's own advice, to set DJANGO_SETTINGS_MODULE, does not
-    # apply here.
-    os.environ[_SETTINGS] = _UNSET
-    try:
-        built = _built(name, list(arguments.apps))
-    finally:
-        os.environ.pop(_SETTINGS, None)
-    settings.configure(**built)
-    if not checking:
-        django.setup(set_prefix=not serving)
-        return
-    try:
-        django.setup(set_prefix=False)
-    except ImproperlyConfigured:
-        raise
-    except Exception as error:
-        raise ImproperlyConfigured(
-            f"host: the apps cannot be loaded: {_cause(error)}"
-        ) from error
-
-
-def _built(name: str, apps: list[str]) -> dict[str, Any]:
-    """Import the deployer's module ``name`` and build the settings."""
-    from django.conf import settings
-
-    from neolith import _configure, host
-
-    with host._deployer_import(name):
-        try:
-            module = importlib.import_module(name)
-            # A lazily imported module runs its code as it is read, so it is
-            # read here, where every guard of the import holds.
-            names = _naming.module_dict(module)
-        except _configure.EarlyRead as error:
-            raise ImproperlyConfigured(
-                f"settings: {_shown(name)} reads Django settings at import; it "
-                "holds the deployer's names, which are read before settings exist"
-            ) from error
-        except ImproperlyConfigured as error:
-            if error is host._refused:
-                raise
-            raise ImproperlyConfigured(
-                f"settings: {_shown(name)} cannot be imported: {_cause(error)}"
-            ) from error
-        except Exception as error:
-            raise ImproperlyConfigured(
-                f"settings: {_shown(name)} cannot be imported: {_cause(error)}"
-            ) from error
-    if settings.configured:
-        raise ImproperlyConfigured(
-            f"settings: {_shown(name)} configured Django's settings while it was "
-            "imported; it holds the deployer's names, which are read before "
-            "settings exist"
-        )
-    if names is None:
-        raise ImproperlyConfigured(
-            f"settings: {_shown(name)} is a {_naming.type_name(module)}, not a module"
-        )
-    return host._build(apps, names, closed=True)
-
-
 def _migrate(arguments: argparse.Namespace) -> int:
     from django.core.management import call_command
 
-    _set_up(arguments, serving=False)
+    _entry.set_up(arguments.settings, arguments.apps, serving=False)
     call_command("migrateapps", stdout=sys.stdout, stderr=sys.stderr)
     return 0
 
@@ -379,7 +306,7 @@ def _check(arguments: argparse.Namespace) -> int:
     if problems:
         return 2
     with _check.guarded(), _check.deployer(arguments.settings):
-        _set_up(arguments, serving=False, checking=True)
+        _entry.set_up(arguments.settings, arguments.apps, serving=False, checking=True)
         # The command exits with the check's status itself when it is not 0.
         call_command("checkapps", stdout=sys.stdout, stderr=sys.stderr)
     return 0
@@ -391,7 +318,7 @@ def _run(arguments: argparse.Namespace) -> int:
     from neolith import _host, _server
 
     host, port, ipv6 = arguments.bind or parse_bind(_DEFAULT_BIND)
-    _set_up(arguments, serving=True)
+    _entry.set_up(arguments.settings, arguments.apps, serving=True)
     handler = WSGIHandler()
     shown = f"[{host}]" if ipv6 else host
     try:
