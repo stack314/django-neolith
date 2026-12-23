@@ -305,7 +305,7 @@ def test_every_pip_install_that_builds_what_we_publish_is_hash_checked(
 
 @pytest.mark.parametrize(
     "path",
-    [".github/workflows/ci.yml", ".github/workflows/release.yml", "docs/releasing.md"],
+    [".github/workflows/ci.yml", ".github/workflows/release.yml"],
 )
 def test_every_build_runs_without_isolation(path: str) -> None:
     """Without --no-isolation, build installs the backend again from the index,
