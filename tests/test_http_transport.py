@@ -43,7 +43,12 @@ from neolith import (
     contract,
     transports,
 )
-from neolith._connector import Connector, Failure, InProcess
+from neolith._connector import (
+    Connector,
+    Failure,
+    InProcess,
+    internal_message,
+)
 from neolith._context import Sent
 from neolith._contracts import Action
 from neolith._crossing import Receiver
@@ -120,12 +125,14 @@ class Recorded:
 
 @contextlib.contextmanager
 def _desk(
-    *scripts: Script, callers: _caller.Callers | None = None
+    *scripts: Script,
+    callers: _caller.Callers | None = None,
+    limit: int | None = _http.BODY_LIMIT,
 ) -> Iterator[tuple[Any, Provider]]:
     """A connector to desk.v1 over HTTP, with the provider ``scripts`` play."""
     provider = Provider(scripts)
     pool = _http.Pool(_http.Origin.parse(ORIGIN), opener=provider.open)
-    transport = HTTPTransport(Desk, pool, callers or _callers("shop"))
+    transport = HTTPTransport(Desk, pool, callers or _callers("shop"), lambda: limit)
     try:
         yield Connector(Desk, transport), provider
     finally:
@@ -137,11 +144,15 @@ def _root(app: str | None = "shop", **given: Any) -> Any:  # noqa: ANN401
     return _context.root(app, requires=("desk.v1",), **given)
 
 
-def _outcome(response: bytes, call: Callable[[Any], object] | None = None) -> object:
+def _outcome(
+    response: bytes,
+    call: Callable[[Any], object] | None = None,
+    limit: int | None = _http.BODY_LIMIT,
+) -> object:
     """What the caller gets when the provider answers ``response``: the
     reply, or the ``ContractError``.
     """
-    with _desk(Recorded(response).script) as (connector, _), _root():
+    with _desk(Recorded(response).script, limit=limit) as (connector, _), _root():
         try:
             return (call or (lambda c: c.ask(Ask(n=1))))(connector)
         except ContractError as error:
@@ -221,6 +232,177 @@ def test_a_deep_error_body_is_judged_without_recursion_on_a_small_stack() -> Non
     # Text nested deeper than the reader admits is not JSON text to it, so
     # it carries no neolith error body (spec 03, as HTTP-7 reads a token).
     assert on_a_small_stack(_judge_deep_error_bodies) == (0, "", ["unavailable"] * 3)
+
+
+# A response whose body is above this host's limit (ADR 0039 Decision 3).
+
+LIMIT = 100
+# What a response declares when it declares a length, which no message to the
+# caller may carry.
+DECLARED = 987654321
+_CHUNKS = b"HTTP/1.1 %d X\r\nTransfer-Encoding: chunked\r\n\r\n"
+_KEY = 'NEOLITH["REMOTE_REPLY_MAX_SIZE"]'
+
+
+def _declaring(status: int) -> bytes:
+    return f"HTTP/1.1 {status} X\r\nContent-Length: {DECLARED}\r\n\r\n".encode()
+
+
+def _gone_of(size: int) -> bytes:
+    """A neolith error body of ``size`` bytes, of a kind ``ask`` declares."""
+    body = b'{"kind":"gone","message":"%b","data":{"n":1}}'
+    return body % (b"m" * (size - len(body) + 2))
+
+
+def _then_closes(response: bytes) -> Script:
+    return Recorded(response).script
+
+
+def _then_waits(response: bytes) -> Script:
+    """Answer, then send nothing and keep the connection open."""
+
+    def script(sock: socket.socket) -> None:
+        read_request(sock)
+        sock.sendall(response)
+        assert sock.recv(1) == b""
+
+    return script
+
+
+ABOVE = {
+    "200, declared, then a close": (_then_closes, _declaring(200), "internal"),
+    "200, declared, then nothing": (_then_waits, _declaring(200), "internal"),
+    "200, chunked, then a close": (
+        _then_closes,
+        _CHUNKS % 200 + b"fff\r\n",
+        "internal",
+    ),
+    "200, to the end of the connection": (
+        _then_closes,
+        b"HTTP/1.1 200 X\r\n\r\n" + b"a" * 101,
+        "internal",
+    ),
+    "201, declared": (_then_closes, _declaring(201), "internal"),
+    "299, declared": (_then_closes, _declaring(299), "internal"),
+    "300, declared": (_then_closes, _declaring(300), "unavailable"),
+    "422, a neolith error body": (
+        _then_closes,
+        _response(422, _gone_of(101)),
+        "unavailable",
+    ),
+    "503, declared, then a close": (_then_closes, _declaring(503), "unavailable"),
+    "503, declared, then nothing": (_then_waits, _declaring(503), "unavailable"),
+    "503, chunked, then a close": (
+        _then_closes,
+        _CHUNKS % 503 + b"fff\r\n",
+        "unavailable",
+    ),
+}
+
+
+@pytest.mark.spec("HTTP-48", "HTTP-19", "TRN-31")
+@pytest.mark.parametrize(("play", "response", "kind"), ABOVE.values(), ids=ABOVE.keys())
+def test_a_body_above_the_limit_ends_the_call_by_its_status(
+    play: Callable[[bytes], Script],
+    response: bytes,
+    kind: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    status = int(response[9:12])
+    with (
+        caplog.at_level(logging.DEBUG, "neolith"),
+        _desk(play(response), limit=LIMIT) as (connector, _),
+        _root() as scope,
+        pytest.raises(ContractError) as raised,
+    ):
+        # A call that waited for the rest of the body would be a timeout.
+        connector.ask(Ask(), timeout=30)
+    trace = scope.context.trace_id
+    error = raised.value
+    assert error.kind == kind
+    assert error.__context__ is None
+    assert error.__cause__ is None
+    said = (
+        f"the provider at {ORIGIN} answered {status} with a body above this host's "
+        "limit of 100 bytes"
+    )
+    (record,) = caplog.records
+    if kind == "internal":
+        assert error.message == internal_message(trace)
+        assert record.levelno == logging.ERROR
+        assert record.exc_info
+        logged = str(record.exc_info[1])
+    else:
+        assert error.message == said
+        assert record.levelno == logging.WARNING
+        logged = record.getMessage()
+    assert trace in record.getMessage()
+    declared = re.search(rb"Content-Length: ([0-9]+)", response)
+    length = (
+        f"a declared length of {declared[1].decode()}"
+        if declared is not None
+        else "no declared length"
+    )
+    assert f"{said} ({_KEY}; {length})" in logged
+    assert str(DECLARED) not in f"{error!s} {error!r}"
+
+
+@pytest.mark.spec("HTTP-48", "CON-46")
+def test_an_error_body_of_exactly_the_limit_ends_the_call_with_its_kind() -> None:
+    assert len(_gone_of(LIMIT)) == LIMIT
+    outcome = _outcome(_response(422, _gone_of(LIMIT)), limit=LIMIT)
+    assert type(outcome) is ContractError
+    assert (outcome.kind, outcome.data) == ("gone", Gone(n=1))
+
+
+@pytest.mark.spec("HTTP-48", "TRN-8")
+@pytest.mark.parametrize(("play", "response", "kind"), ABOVE.values(), ids=ABOVE.keys())
+def test_only_an_oversized_error_response_moves_an_idempotent_call(
+    play: Callable[[bytes], Script], response: bytes, kind: str
+) -> None:
+    providers = [
+        Provider([play(response)]),
+        Provider([Recorded(_response(200, b'{"n":7}')).script]),
+    ]
+    pools = [
+        _http.Pool(_http.Origin.parse(origin), opener=provider.open)
+        for origin, provider in zip(
+            (ORIGIN, "http://other.test"), providers, strict=True
+        )
+    ]
+    transports_ = [
+        HTTPTransport(Desk, pool, _callers("shop"), lambda: LIMIT) for pool in pools
+    ]
+    connector: Any = Connector(Desk, *transports_)
+    try:
+        with _root():
+            if kind == "unavailable":
+                assert connector.ask(Ask(), timeout=30) == Told(n=7)
+            else:
+                with pytest.raises(ContractError) as raised:
+                    connector.ask(Ask(), timeout=30)
+                assert raised.value.kind == "internal"
+    finally:
+        for pool, provider in zip(pools, providers, strict=True):
+            pool.close()
+            provider.finish()
+    assert providers[1].opened == (1 if kind == "unavailable" else 0)
+
+
+@pytest.mark.spec("HTTP-48")
+def test_the_limit_is_asked_for_each_call_and_is_4_mib_unless_given() -> None:
+    limits: list[int | None] = [6, None, 7]
+    reply = _response(200, b'{"n":1}')
+    with (
+        _desk(*[Recorded(reply, reply).script] * 2) as (connector, _),
+        _root(),
+    ):
+        assert connector._transport._limit() == 4194304
+        connector._transport._limit = lambda: limits.pop(0)
+        with pytest.raises(ContractError):
+            connector.ask(Ask())
+        assert connector.ask(Ask()) == Told(n=1)
+        assert connector.ask(Ask()) == Told(n=1)
 
 
 # The fields of one attempt (ADR 0027 Decision 9, in ADR 0028's order).

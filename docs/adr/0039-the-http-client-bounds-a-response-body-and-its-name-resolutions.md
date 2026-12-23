@@ -1,12 +1,13 @@
 # 0039. The HTTP client refuses a response body above a limit of the caller's host, 4 MiB unless `NEOLITH["REMOTE_REPLY_MAX_SIZE"]` says otherwise, and runs at most four resolutions of one origin's name at a time
 
-- **Status:** Proposed
+- **Status:** Accepted
+- **Accepted:** 2026-12-23
 - **Date:** 2026-12-22
 - **Narrows:** [0008](0008-typed-contract-errors-in-both-modes.md) (one sentence of Decision 2; Decision 3 here), [0033](0033-eight-points-of-the-http-transport-settled-for-0-1.md) (five sentences of Decision 6 and one of the record's consequences, Decision 3 here; one sentence of Decision 1, Decision 4 here) and [0028](0028-the-http-transport-uses-the-standard-library-only.md) (one sentence of the response table's framing row, the sentence under that table and two of the record's consequences, Decision 2 here; two sentences of Decision 2 on name resolution, Decision 5 here). When this record is accepted, each gains `Narrowed by 0039 (Decision k)` under its status (D2); nothing else in them changes.
 - **Settles:** 0028 open question 1, "A limit on the size of a reply or an error body".
 - **Leaves unchanged:** every requirement of the specification, CNF-1, HTTP-19, HTTP-40 and TRN-18 among them, and spec 01's kinds table; [0014](0014-pluggable-connector-transports.md)'s `OPTIONS`, which stays exactly `{"url": ...}`; [0031](0031-a-contract-version-is-routed-by-single-unless-local-first-is-named.md)'s rule for moving a call; every byte a caller writes and a provider answers; the in-process transport. One requirement is added, and four sentences of prose change, three in spec 02 and one in spec 06 (Decision 7).
 
-The requirement this record adds is named `HTTP-new-r1` until the pull request that adds it numbers it (P5). In this record's own sentences, 0.1 means the releases 0.1.0 to 0.1.2 of django-neolith. The specification's draft is also numbered 0.1, and the one sentence quoted from spec 06 uses it in that sense (Decision 7).
+The requirement this record adds is HTTP-48, numbered by the pull request that added it (P5). In this record's own sentences, 0.1 means the releases 0.1.0 to 0.1.2 of django-neolith. The specification's draft is also numbered 0.1, and the one sentence quoted from spec 06 uses it in that sense (Decision 7).
 
 ## Context
 
@@ -140,7 +141,7 @@ Some calls that failed in 0.1 now fail with another kind, because the client ref
 
   In the first two, an end is a reset, a close or, over `https`, a close without a TLS `close_notify`.
 - **A response the client refuses before the deadline, and in 0.1 was still reading at the deadline.** The call ended with `timeout`, which never moves a call. It now ends at the refusal, with the kind its status gives: `internal`, or `unavailable`, which moves an idempotent call.
-- **An error response whose neolith error body is above the limit.** The call ended with the kind that body gave it. It now ends with `unavailable`, as said above.
+- **An error response whose neolith error body is above the limit.** The call ended with the kind that body gave it, or with `internal` when the body could not be read against the contract (CON-49). It now ends with `unavailable`, as said above.
 
 A response of any other status with such a fault was `unavailable` and still is.
 
@@ -229,22 +230,22 @@ Alternative weighed: **the name `REMOTE_RESPONSE_MAX_SIZE`.** It is exact, since
 
 One requirement is added, in spec 03 under *Sending a call and reading its response*, after HTTP-6. It mirrors HTTP-40:
 
-> **HTTP-new-r1.** A caller MAY refuse a response whose body is above a limit of its own. It refuses before it reads the body when the response states the body's length. It then fails the call with `internal` when the status is a success, and otherwise as a response that carries no neolith error body (HTTP-19), and closes the connection. HTTP-6 comes first for what the caller has read when it refuses; this comes before HTTP-6 for the rest of the body.
+> **HTTP-48.** A caller MAY refuse a response whose body is above a limit of its own. It refuses before it reads the body when the response states the body's length. It then fails the call with `internal` when the status is a success, and otherwise as a response that carries no neolith error body (HTTP-19), and closes the connection. HTTP-6 comes first for what the caller has read when it refuses; this comes before HTTP-6 for the rest of the body.
 
 The last sentence states the order of Decision 2 as spec 02 states such an order where it has one (TRN-20, TRN-72, TRN-74). Without it HTTP-6, a MUST, would ask `unavailable` for "a body that ends before its framing says it does" of a caller that refused that body before it ended.
 
 Four sentences of prose change, none with an ID:
 
-- Spec 02, under *The transport interface*, says a transport produces "`internal` for a reply or error from the provider that does not validate against the contract". It becomes: "`internal` for a reply or error from the provider that does not validate against the contract, or for a reply the caller refuses to read (03, HTTP-new-r1)", with 03 linked as spec 02 links it.
+- Spec 02, under *The transport interface*, says a transport produces "`internal` for a reply or error from the provider that does not validate against the contract". It becomes: "`internal` for a reply or error from the provider that does not validate against the contract, or for a reply the caller refuses to read (03, HTTP-48)", with 03 linked as spec 02 links it.
 - The same paragraph ends: "An error the provider's host delivers otherwise passes through unchanged." It becomes: "An error the provider's host delivers, in a response the caller reads, otherwise passes through unchanged." An error in a response the caller refuses for its limit does not pass through, and neither, today, does one in a body nested deeper than the caller's reader admits.
 - Spec 02, after TRN-74, says a call is not moved by "an error a provider's host delivered of another kind". It becomes: "an error of another kind that a provider's host delivered and the caller read" (Decision 3).
-- Spec 06's paragraph after CNF-1 lists four refusals placed on one transport. Its second sentence begins "In 0.1 there are four, all on the HTTP transport", cites ADR 0033 Decision 1, and ends with "and a request over plain HTTP to a host that requires HTTPS", citing ADR 0011. It becomes "In 0.1 there are five, all on the HTTP transport", cites ADR 0039 Decision 4 beside ADR 0033, keeps its four items as they are, and ends with a fifth: "and a response that a caller refuses for a limit of its own on the body (HTTP-new-r1), which no in-process call meets." There, 0.1 is the draft of the specification, which HTTP-new-r1 joins.
+- Spec 06's paragraph after CNF-1 lists four refusals placed on one transport. Its second sentence begins "In 0.1 there are four, all on the HTTP transport", cites ADR 0033 Decision 1, and ends with "and a request over plain HTTP to a host that requires HTTPS", citing ADR 0011. It becomes "In 0.1 there are five, all on the HTTP transport", cites ADR 0039 Decision 4 beside ADR 0033, keeps its four items as they are, and ends with a fifth: "and a response that a caller refuses for a limit of its own on the body (HTTP-48), which no in-process call meets." There, 0.1 is the draft of the specification, which HTTP-48 joins.
 
 Nothing is withdrawn, and no requirement changes its words. The requirement joins draft 0.1 of the specification, the version it is at; this record does not change that version.
 
 Decision 5 adds no requirement. TRN-64 already says a caller stops waiting at its deadline while it resolves the provider's name, and the cap adds no kind and no message.
 
-No case is added to the neutral case files. HTTP-new-r1 is a MAY, so it binds no implementation, as HTTP-40 has no case. django-neolith's own tests cite it (Decision 8).
+No case is added to the neutral case files. HTTP-48 is a MAY, so it binds no implementation, as HTTP-40 has no case. django-neolith's own tests cite it (Decision 8).
 
 ### 8. Tests
 
@@ -267,7 +268,7 @@ No case is added to the neutral case files. HTTP-new-r1 is a MAY, so it binds no
 - a deadline that passes before the limit is reached is `timeout`;
 - with no limit, a body above the default is read.
 
-**The transport.** Each of these cites HTTP-new-r1:
+**The transport.** Each of these cites HTTP-48:
 
 - a 200 over the limit is `internal`, with the trace identifier in the message, and one log line that names the origin, the status, the limit, the key and the declared length;
 - a 503 over the limit is `unavailable`, with Decision 3's message and one `WARNING`;
@@ -325,7 +326,7 @@ Follows principles 6 (*visible failure over transparent calls*) and 12 (*small c
 
 Two pull requests into `release/0.2.0`, in this order. Both edit `src/neolith/_http.py`, so the second starts when the first has merged.
 
-1. **`feat!: refuse a response body above the caller's limit`.** Decisions 1 to 4, 6 and 7, with HTTP-new-r1, numbered there. Files:
+1. **`feat!: refuse a response body above the caller's limit`.** Decisions 1 to 4, 6 and 7, with HTTP-48, numbered there. Files:
    - `src/neolith/_http.py` (the reader and `exchange`) and `src/neolith/_http_transport.py` (the mapping and the messages);
    - `src/neolith/_checks.py` and `src/neolith/_host.py` (the key, its row and its view);
    - `spec/03-http-transport.md`, `spec/02-transports.md` and `spec/06-conformance.md` (Decision 7);

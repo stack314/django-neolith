@@ -15,13 +15,17 @@ through a set-up that refuses; the ``setting_changed`` receiver through
 ``override_settings`` on the suite's own host.
 """
 
+import contextlib
 import copy
 import json
 import ntpath
 import os
+import secrets
+import socket
 import subprocess
 import sys
 import textwrap
+import threading
 import types
 from collections.abc import Callable, Iterator
 from decimal import Decimal
@@ -45,6 +49,7 @@ from neolith._databases import databases_problems, sqlite_path
 from neolith._declaration import declaration_of
 from tests import host_apps
 from tests.hosting import NEOLITH_KEYS, in_built_host, in_fresh_process
+from tests.http_peer import read_request
 from tests.test_host import WriteApp
 from tests.test_host import write_app as write_app
 
@@ -314,6 +319,63 @@ def test_neolith_has_one_form_in_the_builder(neolith: object, message: str) -> N
     if neolith is None:
         del given["NEOLITH"]
     assert refusal(HOSTED, given) == message
+
+
+REPLY = 'NEOLITH["REMOTE_REPLY_MAX_SIZE"]'
+_REPLY_TYPE = f"{REPLY}: expected a number of bytes as an int, or None, got "
+_REPLY_RANGE = f"{REPLY}: is outside 1 to 999999999999999999 bytes"
+
+
+class _Size(int):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("size", "message"),
+    [
+        (True, f"{_REPLY_TYPE}bool"),
+        (1.5, f"{_REPLY_TYPE}float"),
+        ("4194304", f"{_REPLY_TYPE}str"),
+        (_Size(5), f"{_REPLY_TYPE}_Size"),
+        (0, _REPLY_RANGE),
+        (-1, _REPLY_RANGE),
+        (10**18, _REPLY_RANGE),
+        # Python refuses to write an int of more than 4300 digits as text.
+        (10**4999, _REPLY_RANGE),
+        (-(10**4999), _REPLY_RANGE),
+    ],
+    ids=[
+        "a bool",
+        "a float",
+        "a str",
+        "a subclass of int",
+        "0",
+        "-1",
+        "19 digits",
+        "5000 digits",
+        "5000 digits below 0",
+    ],
+)
+def test_a_reply_limit_outside_its_form_is_refused(size: object, message: str) -> None:
+    given = deployer(NEOLITH={"REMOTE_REPLY_MAX_SIZE": size})
+    assert refusal(HOSTED, given) == message
+
+
+@pytest.mark.parametrize(
+    ("neolith", "limit"),
+    [
+        ({}, 4194304),
+        ({"REMOTE_REPLY_MAX_SIZE": None}, None),
+        ({"REMOTE_REPLY_MAX_SIZE": 1}, 1),
+        ({"REMOTE_REPLY_MAX_SIZE": 10**18 - 1}, 10**18 - 1),
+    ],
+    ids=["absent", "None", "the least", "the most"],
+)
+def test_a_reply_limit_is_admitted_with_no_remote_provider_and_read_back(
+    neolith: dict[str, Any], limit: int | None
+) -> None:
+    built = configure(HOSTED, deployer(NEOLITH=neolith))
+    assert _checks.reply_limit(built["NEOLITH"]) == limit
 
 
 def test_an_undeclared_app_that_a_hosted_app_names_as_a_battery_is_refused(
@@ -1325,6 +1387,10 @@ _MUTATIONS: dict[str, tuple[Callable[[dict[str, Any]], None], str]] = {
         lambda d: d["NEOLITH"].update(REQUEST_DEADLINE=True),
         'NEOLITH["REQUEST_DEADLINE"]',
     ),
+    "reply limit": (
+        lambda d: d["NEOLITH"].update(REMOTE_REPLY_MAX_SIZE=0),
+        'NEOLITH["REMOTE_REPLY_MAX_SIZE"]',
+    ),
     "silenced": (
         lambda d: d.update(SILENCED_SYSTEM_CHECKS=["neolith.E001"]),
         "SILENCED_SYSTEM_CHECKS",
@@ -1367,6 +1433,9 @@ def _admitted(draw: st.DrawFn) -> tuple[list[str], dict[str, Any]]:
     deadline = draw(st.one_of(st.none(), st.just("absent"), st.integers(1, 100)))
     if deadline != "absent":
         neolith["REQUEST_DEADLINE"] = deadline
+    limit = draw(st.sampled_from(["absent", None, 1, 10**18 - 1]))
+    if limit != "absent":
+        neolith["REMOTE_REPLY_MAX_SIZE"] = limit
     given = deployer(NEOLITH=neolith)
     given.update(
         draw(
@@ -2205,7 +2274,8 @@ def test_a_changed_key_of_an_alias_is_refused_at_set_up(tmp_path: Path) -> None:
     )
 
 
-# After set-up: an override of NEOLITH may change the request deadline only.
+# After set-up: an override of NEOLITH may change the request deadline and the
+# limit on a remote provider's response, and nothing else.
 
 
 @pytest.fixture
@@ -2237,6 +2307,7 @@ def neolith() -> dict[str, Any]:
             lambda n: n.update(REQUEST_DEADLINE=-1),
             'NEOLITH["REQUEST_DEADLINE"]: -1 is outside 0.001 to 9999999.999 seconds',
         ),
+        (lambda n: n.update(REMOTE_REPLY_MAX_SIZE=0), _REPLY_RANGE),
     ],
     ids=[
         "undeclared apps",
@@ -2244,6 +2315,7 @@ def neolith() -> dict[str, Any]:
         "databases",
         "unknown key",
         "deadline out of range",
+        "reply limit out of range",
     ],
 )
 def test_an_override_of_neolith_after_set_up_is_refused_by_key(
@@ -2287,6 +2359,108 @@ def test_the_request_deadline_follows_an_override_and_returns(
     after = _host._current()
     assert after is not None
     assert after.request_deadline == 30.0
+
+
+@pytest.mark.parametrize("size", [5, None])
+def test_the_reply_limit_follows_an_override_and_returns(
+    neolith: dict[str, Any], size: int | None
+) -> None:
+    assert _host.reply_limit() == 4194304
+    changed = {**neolith, "REMOTE_REPLY_MAX_SIZE": size}
+    with override_settings(NEOLITH=changed):
+        assert _host.reply_limit() == size
+        # Each of the two keys changes alone, and neither resets the other.
+        with override_settings(NEOLITH={**changed, "REQUEST_DEADLINE": 5}):
+            now = _host._current()
+            assert now is not None
+            assert (now.reply_limit, now.request_deadline) == (size, 5.0)
+        assert _host.reply_limit() == size
+    assert _host.reply_limit() == 4194304
+
+
+def test_a_call_to_a_remote_provider_is_held_to_the_limit_in_force() -> None:
+    """The limit set-up read, then an override's, on the set-up's own
+    transport and on one ``over_http`` brings."""
+    body = b'{"on_hand":5}'
+    server = socket.create_server(("127.0.0.1", 0))
+    server.settimeout(30)
+
+    def serve() -> None:
+        with contextlib.suppress(OSError):
+            while True:
+                connection, _ = server.accept()
+                with connection:
+                    read_request(connection)
+                    connection.sendall(
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
+                        b"Content-Length: %d\r\n\r\n%b" % (len(body), body)
+                    )
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    origin = f"http://127.0.0.1:{server.getsockname()[1]}"
+    entry = {
+        "BACKEND": "neolith.transports.HTTPTransport",
+        "OPTIONS": {"url": origin},
+    }
+    try:
+        printed = in_built_host(
+            """
+            import django
+            from django.test import override_settings
+
+            django.setup()
+
+            import neolith
+            from neolith._http_transport import over_http
+            from tests.declaration_contracts import Sku
+
+            origin = settings.NEOLITH["REMOTE_PROVIDERS"]["stock.v1"][0]["OPTIONS"]
+
+
+            def ask():
+                try:
+                    neolith.connect("stock.v1").level(Sku(sku="abc"))
+                except neolith.ContractError as error:
+                    return error.kind
+                return "a reply"
+
+
+            def under(size):
+                changed = {**settings.NEOLITH, "REMOTE_REPLY_MAX_SIZE": size}
+                with override_settings(NEOLITH=changed):
+                    return ask()
+
+
+            def all_of_them():
+                return [ask(), under(13), under(None), under(12), ask()]
+
+
+            with neolith.command_scope("web", timeout=30):
+                print(json.dumps(all_of_them()))
+                with over_http("stock.v1", origin["url"]):
+                    print(json.dumps(all_of_them()))
+            """,
+            ["tests.host_apps.web"],
+            {
+                "NEOLITH": {
+                    "REMOTE_PROVIDERS": {"stock.v1": [entry], "couriers.v3": [entry]},
+                    "SIGNING_SECRETS": {
+                        "web": {
+                            "KEY_ID": "web-1",
+                            "SECRET": secrets.token_urlsafe(32),
+                        }
+                    },
+                    "REMOTE_REPLY_MAX_SIZE": 12,
+                }
+            },
+            timeout=120,
+        )
+    finally:
+        server.close()
+        thread.join(30)
+    expected = ["internal", "a reply", "a reply", "internal", "internal"]
+    assert [json.loads(line) for line in printed.splitlines()] == [expected] * 2
 
 
 # The entry: a settings module, run by Django's own tools, each in a process

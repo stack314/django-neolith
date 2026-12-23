@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Accepted:** 2026-11-19
+- Narrowed by [0039](0039-the-http-client-bounds-a-response-body-and-its-name-resolutions.md) (Decisions 3 and 4)
 - **Date:** 2026-11-19
 - **Narrows:** [0011](0011-the-host-serves-contract-endpoints-itself.md) (Decisions 3, 4, 5 and 8 here) and [0017](0017-call-context-explicit-at-the-action-ambient-for-propagation.md) (Decision 1 here). Each gains a `Narrowed by 0033` line under its status (D2).
 

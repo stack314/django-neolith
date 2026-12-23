@@ -22,8 +22,16 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from neolith import _http
-from neolith._http import Origin, Pool, Pools, Response
-from tests.http_peer import OK, Provider, Script, call, fails, read_request
+from neolith._http import Origin, Oversized, Pool, Pools, Response
+from tests.http_peer import (
+    OK,
+    Provider,
+    Script,
+    call,
+    fails,
+    read_request,
+    refuses,
+)
 
 Trust = Callable[[ssl.SSLContext], None]
 
@@ -385,6 +393,66 @@ def test_a_body_to_the_end_needs_close_notify(
             "the provider at https://provider.test did not answer in HTTP/1.1"
         )
         assert error.cause
+
+
+_CHUNKED = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+
+@pytest.mark.spec("HTTP-48")
+@pytest.mark.parametrize(
+    "response",
+    [
+        b"HTTP/1.1 200 OK\r\nContent-Length: 65\r\n\r\n" + b"a" * 64,
+        _CHUNKED + b"40\r\n" + b"a" * 64,
+        _CHUNKED + b"1\r\na\r\n0\r\nX-A: " + b"b" * 49 + b"\r\n",
+        b"HTTP/1.1 200 OK\r\n\r\n" + b"a" * 65,
+    ],
+    ids=["a declared length", "a chunk", "a trailer line", "to the end"],
+)
+def test_a_body_refused_for_the_limit_before_a_ragged_end_is_refused_for_the_limit(
+    ca: trustme.CA,
+    trust: Callable[[Trust], None],
+    secure: Callable[..., tuple[Pool, Provider]],
+    response: bytes,
+) -> None:
+    trust(ca.configure_trust)
+    server = serve(ca.issue_cert("provider.test"))
+    ragged = tls(server, answer_once(response), close_notify=False)
+    pool, provider = secure(ragged, tls(server, answer_once(OK)))
+    declared = 65 if b"Content-Length" in response else None
+    assert refuses(pool, 64) == Oversized(200, 64, declared)
+    # Its connection is not kept.
+    assert call(pool) == Response(200, b"{}")
+    assert provider.opened == 2
+    # With no limit the client reads on, and meets the end.
+    pool, _ = secure(ragged)
+    assert fails(pool, limit=None).message == (
+        "the provider at https://provider.test did not answer in HTTP/1.1"
+    )
+
+
+@pytest.mark.spec("HTTP-6", "HTTP-48")
+@pytest.mark.parametrize(
+    "response",
+    [
+        b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n" + b"a" * 63,
+        _CHUNKED + b"30\r\n" + b"a" * 47,
+        b"HTTP/1.1 200 OK\r\n\r\n" + b"a" * 64,
+    ],
+    ids=["a declared length", "a chunk", "to the end"],
+)
+def test_a_ragged_end_within_the_limit_is_outside_the_table(
+    ca: trustme.CA,
+    trust: Callable[[Trust], None],
+    secure: Callable[..., tuple[Pool, Provider]],
+    response: bytes,
+) -> None:
+    trust(ca.configure_trust)
+    server = serve(ca.issue_cert("provider.test"))
+    pool, _ = secure(tls(server, answer_once(response), close_notify=False))
+    assert fails(pool, limit=64).message == (
+        "the provider at https://provider.test did not answer in HTTP/1.1"
+    )
 
 
 @pytest.mark.spec("TRN-65")

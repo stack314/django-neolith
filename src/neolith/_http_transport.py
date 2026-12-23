@@ -22,7 +22,10 @@ the kind from the body only, never from the status:
   the text the provider wrote; a body that breaks those rules is
   ``internal``, and one that is not UTF-8 JSON text carries none;
 - any other status without one is ``unavailable``, and so is every failure
-  of the client to carry the call, which is logged once at ``WARNING``.
+  of the client to carry the call, which is logged once at ``WARNING``;
+- a body above this host's limit, ``NEOLITH["REMOTE_REPLY_MAX_SIZE"]``, is
+  one the client did not read: ``internal`` for a success status, and
+  ``unavailable`` for any other (ADR 0039 Decision 3).
 
 ``over_http`` is a private test seam (ADR 0014 Decision 6): while it is
 entered, calls for one identity go over HTTP to an origin.
@@ -35,7 +38,7 @@ import logging
 import re
 import secrets
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any, Final, final
 
 from neolith import _caller, _context, _http, _naming
@@ -44,7 +47,14 @@ from neolith._context import Sent, UsageError
 from neolith._contracts import Action, Contract
 from neolith._crossing import Receiver, _interchange
 
-__all__ = ["HTTPTransport", "origin_problem", "over_http", "seamed"]
+__all__ = [
+    "REPLY_KEY",
+    "REPLY_SETTING",
+    "HTTPTransport",
+    "origin_problem",
+    "over_http",
+    "seamed",
+]
 
 _log = logging.getLogger("neolith")
 
@@ -52,6 +62,14 @@ _log = logging.getLogger("neolith")
 _ERROR_MEMBERS: Final = frozenset({"kind", "message", "data"})
 # JSON's whitespace (RFC 8259, section 2).
 _WHITESPACE: Final = re.compile(r"[ \t\n\r]*")
+# The key of NEOLITH that sets the limit on a response's body, and how a
+# message names it (ADR 0039 Decision 6).
+REPLY_KEY: Final = "REMOTE_REPLY_MAX_SIZE"
+REPLY_SETTING: Final = f'NEOLITH["{REPLY_KEY}"]'
+
+
+def _default_limit() -> int | None:
+    return _http.BODY_LIMIT
 
 
 @final
@@ -64,16 +82,24 @@ class HTTPTransport:
     settings and never builds or subclasses it (ADR 0014 Decision 7).
     """
 
-    __slots__ = ("_callers", "_contract", "_pool", "_targets")
+    __slots__ = ("_callers", "_contract", "_limit", "_pool", "_targets")
 
     #: The reply's and an error's text come from a network.
     receiver = Receiver.NETWORK
 
     def __init__(
-        self, declaration: type[Any], pool: _http.Pool, callers: _caller.Callers
+        self,
+        declaration: type[Any],
+        pool: _http.Pool,
+        callers: _caller.Callers,
+        limit: Callable[[], int | None] = _default_limit,
     ) -> None:
         """Carry the calls of ``declaration`` to the origin of ``pool``,
         signing each with the calling app's key in ``callers``.
+
+        ``limit`` gives the most bytes of a response's body this host reads,
+        or ``None`` for no limit. It is asked for each call, since the
+        setting can change after set-up (ADR 0039 Decision 6).
         """
         contract = Contract.of(declaration)
         if type(pool) is not _http.Pool:
@@ -85,6 +111,7 @@ class HTTPTransport:
         self._contract = contract
         self._pool = pool
         self._callers = callers
+        self._limit = limit
         self._targets = {
             name: f"/{contract.name}/v{contract.major}/{name}"
             for name in contract.actions
@@ -120,10 +147,11 @@ class HTTPTransport:
 
         Every outcome that is not a reply is a ``Failure``, raised outside
         any exception handler, so it carries nothing of the client. A
-        response that is a reply of no kind the connector reads, or a neolith
-        error body that cannot be read, is a ``ValueError``, which the
-        connector logs and gives its caller as ``internal``. An action of
-        another contract is a ``TypeError``.
+        response that is a reply of no kind the connector reads, a success
+        whose body is above this host's limit, or a neolith error body that
+        cannot be read, is a ``ValueError``, which the connector logs and
+        gives its caller as ``internal``. An action of another contract is a
+        ``TypeError``.
         """
         identity = self._contract.identity
         if self._contract.actions.get(action.name) is not action:
@@ -156,6 +184,7 @@ class HTTPTransport:
                 request,
                 context.deadline,
                 connect_by,
+                self._limit(),
             )
         except _http.ClientError as failed:
             error = failed
@@ -195,10 +224,27 @@ class HTTPTransport:
         return fields
 
     def _outcome(
-        self, action: Action, sent: Sent, response: _http.Response
+        self, action: Action, sent: Sent, response: _http.Response | _http.Oversized
     ) -> bytes | None:
         """Map a final response as spec 03 says."""
         status = response.status
+        if isinstance(response, _http.Oversized):
+            # The caller's message leaves out the declared length: no message
+            # carries a header's value (ADR 0028). The log has it.
+            message = (
+                f"the provider at {self.origin} answered {status} with a body "
+                f"above this host's limit of {response.limit} bytes"
+            )
+            declared = (
+                "no declared length"
+                if response.length is None
+                else f"a declared length of {response.length}"
+            )
+            cause = f"{message} ({REPLY_SETTING}; {declared})"
+            if 200 <= status < 300:
+                raise ValueError(cause)
+            self._warn(action, sent, cause)
+            raise Failure("unavailable", message)
         if status == 200:
             return response.body
         if status == 204:
@@ -472,7 +518,10 @@ def over_http(identity: str, origin: str) -> Iterator[None]:
     pools = _http.Pools()
     try:
         transport = HTTPTransport(
-            contract.declaration, pools.pool(_http.Origin.parse(origin)), host.callers
+            contract.declaration,
+            pools.pool(_http.Origin.parse(origin)),
+            host.callers,
+            _host.reply_limit,
         )
         connector = Connector(contract.declaration, transport)
         with _SEAMS_LOCK:

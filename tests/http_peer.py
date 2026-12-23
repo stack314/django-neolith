@@ -10,7 +10,14 @@ from collections.abc import Callable, Sequence
 
 import pytest
 
-from neolith._http import ClientError, Pool, Response, exchange
+from neolith._http import (
+    BODY_LIMIT,
+    ClientError,
+    Oversized,
+    Pool,
+    Response,
+    exchange,
+)
 
 TARGET = "/inventory/v1/reserve"
 # Held only here, never in a test's own locals, so that a frame listing shows
@@ -108,8 +115,13 @@ def call(
     deadline: float | None = None,
     fields: Callable[[], Sequence[tuple[str, str]] | None] | None = None,
     body: bytes = BODY,
+    limit: int | None = BODY_LIMIT,
 ) -> Response:
-    return exchange(pool, TARGET, fields or (lambda: FIELDS), body, deadline)
+    found = exchange(
+        pool, TARGET, fields or (lambda: FIELDS), body, deadline, limit=limit
+    )
+    assert isinstance(found, Response)
+    return found
 
 
 def fails(
@@ -117,7 +129,15 @@ def fails(
     deadline: float | None = None,
     fields: Callable[[], Sequence[tuple[str, str]] | None] | None = None,
     body: bytes = BODY,
+    limit: int | None = BODY_LIMIT,
 ) -> ClientError:
     with pytest.raises(ClientError) as raised:
-        call(pool, deadline, fields, body)
+        call(pool, deadline, fields, body, limit)
     return raised.value
+
+
+def refuses(pool: Pool, limit: int, deadline: float | None = None) -> Oversized:
+    """A call whose response the client refuses for ``limit`` (ADR 0039)."""
+    found = exchange(pool, TARGET, lambda: FIELDS, BODY, deadline, limit=limit)
+    assert isinstance(found, Oversized)
+    return found

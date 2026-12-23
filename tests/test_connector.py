@@ -21,6 +21,8 @@ from datetime import UTC, datetime, timedelta, timezone
 from typing import Any, Literal, Protocol, cast
 
 import pytest
+from django.conf import settings
+from django.test import override_settings
 from hypothesis import given
 from hypothesis import strategies as st
 from pydantic import AwareDatetime, BaseModel
@@ -30,6 +32,7 @@ from neolith import (
     ContractDefinitionError,
     ContractError,
     _context,
+    _host,
     action,
     contract,
     implements,
@@ -139,6 +142,18 @@ def test_a_call_returns_the_reply_as_a_new_value() -> None:
     assert _shared(request, received) == set()
     assert _shared(returned, reply) == set()
     assert _shared(request, reply) == set()
+
+
+@pytest.mark.parametrize("limit", [1, None])
+def test_an_in_process_reply_is_held_to_no_limit(limit: int | None) -> None:
+    # The limit on a response's body is the HTTP transport's alone (ADR 0039
+    # Decision 4): in-process, the reply is already in this process's memory.
+    parts = [Part(sku="a" * 100)]
+    changed = {**settings.NEOLITH, "REMOTE_REPLY_MAX_SIZE": limit}
+    with override_settings(NEOLITH=changed):
+        assert _host.reply_limit() == limit
+        reply = _connect(Recording()).reserve(Reserve(order=7, parts=parts))
+    assert reply == Reserved(ok=True, parts=parts)
 
 
 @pytest.mark.spec("TRN-16")
