@@ -174,7 +174,16 @@ $ neolith migrate inventory shop --settings deploy
 $ neolith run inventory shop --settings deploy --bind 127.0.0.1:8000
 ```
 
-`neolith run` uses Django's development server, which is not for production; in production, serve a settings module like the one above with any WSGI or ASGI server. On `SIGINT` or `SIGTERM` it stops taking requests and gives each request in flight until `NEOLITH["REQUEST_DEADLINE"]`, or 30 seconds when that is `None`. Under another server, give its graceful shutdown a timeout no shorter than the request deadline. In a host built by a settings module, `manage.py migrateapps` is the migrate step, and `manage.py migrateapps --check` reports what the host would refuse at start-up. `neolith --version` prints the installed version.
+`neolith run` uses Django's development server, which is not for production. In production, any WSGI or ASGI server serves the same host, given the apps and the module in two environment variables:
+
+```console
+$ export NEOLITH_APPS=inventory,shop NEOLITH_SETTINGS=deploy
+$ gunicorn neolith.wsgi:application
+```
+
+An ASGI server is given `neolith.asgi:application`. The other form is a settings module like the one above, which a host with a `default` database needs. A host that is refused raises as the server imports it, and the [host notes](https://github.com/stack314/django-neolith/blob/main/docs/django-host.md#serving-in-production) say how each server is made to stop then.
+
+On `SIGINT` or `SIGTERM`, `neolith run` stops taking requests and gives each request in flight until `NEOLITH["REQUEST_DEADLINE"]`, or 30 seconds when that is `None`. Under another server, give its graceful shutdown a timeout no shorter than the request deadline. In a host built by a settings module, `manage.py migrateapps` is the migrate step, and `manage.py migrateapps --check` reports what the host would refuse at start-up. `neolith --version` prints the installed version.
 
 <!-- neolith-example:end -->
 

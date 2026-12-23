@@ -218,9 +218,10 @@ _CASES: dict[type, Case] = {
 }
 
 
-# Importing it raises, by design: the command line points Django at it while
-# settings do not exist yet.
-_RAISES = frozenset({"neolith._unset"})
+# Importing one raises, by design: Django is pointed at the first while
+# settings do not exist yet, and the other two build the host that the
+# environment of a server process names (ADR 0041 Decision 2).
+_RAISES = frozenset({"neolith._unset", "neolith.asgi", "neolith.wsgi"})
 
 
 def _found() -> Iterator[type]:
