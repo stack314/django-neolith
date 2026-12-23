@@ -19,7 +19,7 @@ A transport MUST:
 - **TRN-3.** map every failure it can observe onto a standard error kind ([01](01-contracts.md)); a transport MUST NOT surface its own exception types to the caller;
 - **TRN-4.** enforce a deadline: a call whose deadline passes before the call ends fails with `timeout`.
 
-Which kinds a transport produces is set by [ADR 0008](../docs/adr/0008-typed-contract-errors-in-both-modes.md): `unavailable` or `timeout` for a failure of its own in carrying a call, and `internal` for a reply or error from the provider that does not validate against the contract, apart from an error of a kind the caller does not know. A request that fails the caller's own check is never sent, and the caller and the provider run their checks in the order given under [The call context across calls](#the-call-context-across-calls), so a caller that checks its own requests gets the same result in every mode ([ADR 0007](../docs/adr/0007-in-process-transport-serializes.md)). An error the provider's host delivers otherwise passes through unchanged.
+Which kinds a transport produces is set by [ADR 0008](../docs/adr/0008-typed-contract-errors-in-both-modes.md): `unavailable` or `timeout` for a failure of its own in carrying a call, and `internal` for a reply or error from the provider that does not validate against the contract, or for a reply the caller refuses to read ([03](03-http-transport.md), HTTP-48), apart from an error of a kind the caller does not know. A request that fails the caller's own check is never sent, and the caller and the provider run their checks in the order given under [The call context across calls](#the-call-context-across-calls), so a caller that checks its own requests gets the same result in every mode ([ADR 0007](../docs/adr/0007-in-process-transport-serializes.md)). An error the provider's host delivers, in a response the caller reads, otherwise passes through unchanged.
 
 ## Values across a call
 
@@ -104,7 +104,7 @@ An app of the host answers every call to the contract versions it provides, and 
 
 **TRN-74.** A call that has moved MUST NOT end with a `timeout` that says it was not sent, since an earlier attempt may have run its action. This comes before TRN-28, TRN-64 and [03](03-http-transport.md)'s HTTP-17, which say a call is not sent when its budget or its deadline ends before its request is written, and before TRN-38's rule that a `timeout` a transport produced is passed on as it is.
 
-So `timeout`, whose outcome is unknown, never moves a call, and neither does an error a provider's host delivered of another kind, such as `unauthenticated` for a credential it refused. A call refused before it is sent is refused for every provider alike. A non-idempotent call makes one attempt, under every policy.
+So `timeout`, whose outcome is unknown, never moves a call, and neither does an error of another kind that a provider's host delivered and the caller read, such as `unauthenticated` for a credential it refused. A call refused before it is sent is refused for every provider alike. A non-idempotent call makes one attempt, under every policy.
 
 Decision records: [0014](../docs/adr/0014-pluggable-connector-transports.md), [0031](../docs/adr/0031-a-contract-version-is-routed-by-single-unless-local-first-is-named.md).
 

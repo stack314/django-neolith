@@ -10,8 +10,14 @@ client never sends a call twice; the one exception is a first ``send`` on a
 reused connection that the socket refused before taking any byte, which
 cannot have reached the provider.
 
-``exchange`` returns the final status and the body's bytes, or raises a
-``ClientError`` with the kind and message of ADR 0028's failure table. That
+The client reads a response's body only up to a limit its caller gives (ADR
+0039): a body above it is refused before the rest of it is read, and its
+connection is closed.
+
+``exchange`` returns the final status and the body's bytes, or, for a body
+above the limit, the final status and the length the response declared. It
+raises a ``ClientError`` with the kind and message of ADR 0028's failure
+table for a call the client could not carry to a final response. That
 error is raised outside every exception handler of the client, so it carries
 no cause, no context and none of the client's frames, which hold the request's
 header bytes.
@@ -37,7 +43,15 @@ from neolith._connector import _LATE, _NOT_SENT
 from neolith._contracts import _SEGMENT
 from neolith._frozen import once
 
-__all__ = ["ClientError", "Origin", "Pool", "Pools", "Response", "exchange"]
+__all__ = [
+    "ClientError",
+    "Origin",
+    "Oversized",
+    "Pool",
+    "Pools",
+    "Response",
+    "exchange",
+]
 
 # ADR 0028, the admitted set's constants.
 CONNECT_CAP = 10.0  # seconds: resolve, connect and handshake together
@@ -48,6 +62,9 @@ IDLE_EXPIRY = 1.0  # seconds an idle connection is kept
 LINE_LIMIT = 65536  # bytes in a status, field or chunk-size line, with its CRLF
 FIELD_LIMIT = 100  # field lines in one header or trailer section
 LOG_LIMIT = 200  # characters of a failure's text kept for the log
+# Bytes after a response's header section, chunk framing included, that the
+# client reads when its caller gives no other limit (ADR 0039 Decision 1).
+BODY_LIMIT = 4194304
 _KEEPALIVE = (("TCP_KEEPIDLE", 60), ("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 6))
 _CHUNK = 65536  # bytes asked of one recv_into
 # Bytes given to one send over TLS: one record's plaintext at most, so a send
@@ -143,6 +160,23 @@ class Response:
 @final
 @once
 @dataclass(frozen=True, slots=True)
+class Oversized:
+    """A final response whose body is above ``limit`` bytes, and was not read.
+
+    ``length`` is the ``Content-Length`` the response declared, or ``None``
+    for a body that is chunked or runs to the end of the connection. It is a
+    type of its own, so that such a response is never taken for one with an
+    empty body (ADR 0039 Decision 2).
+    """
+
+    status: int
+    limit: int
+    length: int | None
+
+
+@final
+@once
+@dataclass(frozen=True, slots=True)
 class Origin:
     """A provider's origin, from a url that is exactly its serialisation.
 
@@ -209,6 +243,14 @@ class _Ended(Exception):
 
 class _Outside(Exception):
     """A response outside ADR 0028's response table."""
+
+
+class _Above(Exception):
+    """A response's body is above ``limit``, the one the client was given."""
+
+    def __init__(self, limit: int) -> None:
+        super().__init__()
+        self.limit = limit
 
 
 class _Refused(ValueError):
@@ -588,7 +630,8 @@ def exchange(
     body: bytes,
     deadline: float | None,
     connect_by: float | None = None,
-) -> Response:
+    limit: int | None = BODY_LIMIT,
+) -> Response | Oversized:
     """Send one call and read its final response, by ``deadline`` at the latest.
 
     Args:
@@ -604,9 +647,13 @@ def exchange(
             ready, besides the connect cap and the deadline, or ``None``: an
             attempt's share of the connect phase (ADR 0031 Decision 5). The
             replacement connection is held to the same time.
+        limit: The most bytes of the response to read after its header
+            section, chunk framing included, or ``None`` for no limit (ADR
+            0039 Decision 1).
 
     Returns:
-        The final status and the body's bytes.
+        The final status and the body's bytes, or an ``Oversized`` when the
+        body is above ``limit``.
 
     Raises:
         ClientError: The call failed with ``timeout`` or ``unavailable``.
@@ -615,7 +662,7 @@ def exchange(
     """
     handled = sys.exception()
     try:
-        return _exchange(pool, target, fields, body, deadline, connect_by)
+        return _exchange(pool, target, fields, body, deadline, connect_by, limit)
     except _Stop as stop:
         error: Exception = stop.error
     except _Refused as refused:
@@ -653,7 +700,8 @@ def _exchange(
     body: bytes,
     deadline: float | None,
     connect_by: float | None,
-) -> Response:
+    limit: int | None,
+) -> Response | Oversized:
     if not _TARGET.fullmatch(target):
         raise _Refused("the target is not a contract action's path")
     origin = pool.origin
@@ -682,7 +730,7 @@ def _exchange(
             raise
         break
     try:
-        response, keep = _read(connection, deadline, origin, failed)
+        response, keep = _read(connection, deadline, origin, failed, limit)
     except BaseException:
         connection.close()
         raise
@@ -837,10 +885,11 @@ def _read(
     deadline: float | None,
     origin: Origin,
     failed: OSError | None,
-) -> tuple[Response, bool]:
+    limit: int | None,
+) -> tuple[Response | Oversized, bool]:
     """Read the final response; whether the connection can be kept after it."""
     try:
-        return _response(connection, deadline)
+        return _response(connection, deadline, limit)
     except _Outside as error:
         raise _outside(origin, error) from None
     except _Ended as error:
@@ -884,25 +933,62 @@ def _line(connection: _Connection, deadline: float | None) -> bytes:
             raise _Ended("the connection closed")
 
 
+@final
+class _Count:
+    """The bytes of one response after its header section, held to ``limit``.
+
+    ``add`` counts bytes the client has read and judged, or is about to read,
+    and raises ``_Above`` when they take the count above the limit. A line of
+    framing is judged against ADR 0028's table before it is added, and a
+    chunk is added before its data is read (ADR 0039 Decision 2).
+    """
+
+    __slots__ = ("limit", "total")
+
+    def __init__(self, limit: int | None) -> None:
+        self.limit = limit
+        self.total = 0
+
+    def add(self, size: int) -> None:
+        self.total += size
+        if self.limit is not None and self.total > self.limit:
+            raise _Above(self.limit)
+
+
 def _section(
-    connection: _Connection, deadline: float | None
+    connection: _Connection, deadline: float | None, count: _Count | None = None
 ) -> list[tuple[bytes, bytes]]:
-    """A header or trailer section: names lowercased, values without OWS."""
+    """A header or trailer section: names lowercased, values without OWS.
+
+    Each line of a trailer section, its empty last one included, is added to
+    ``count``; a header section has none.
+    """
     fields: list[tuple[bytes, bytes]] = []
     while True:
         line = _line(connection, deadline)
         if not line:
+            if count is not None:
+                count.add(2)
             return fields
         if len(fields) == FIELD_LIMIT:
             raise _Outside(f"more than {FIELD_LIMIT} field lines")
         name, colon, value = line.partition(b":")
         if not colon or not _NAME.fullmatch(name) or not _VALUE.fullmatch(value):
             raise _Outside(f"a field line is not admitted: {line!r}")
+        if count is not None:
+            count.add(len(line) + 2)
         fields.append((name.lower(), value.strip(b" \t")))
 
 
-def _response(connection: _Connection, deadline: float | None) -> tuple[Response, bool]:
-    """Read past interim responses to the final one, then its body."""
+def _response(
+    connection: _Connection, deadline: float | None, limit: int | None
+) -> tuple[Response | Oversized, bool]:
+    """Read past interim responses to the final one, then its body.
+
+    A response whose body is above ``limit`` ends the reading there, so a
+    fault in the rest of that body is never seen, and its connection is not
+    kept (ADR 0039 Decision 2).
+    """
     interim = 0
     while True:
         line = _line(connection, deadline)
@@ -935,13 +1021,18 @@ def _response(connection: _Connection, deadline: float | None) -> tuple[Response
         if codings or (lengths and int(lengths[0]) != 0):
             keep = False
         return Response(status, b""), keep
+    length = int(lengths[0]) if lengths else None
+    count = _Count(limit)
     try:
-        if lengths:
-            body = _exactly(connection, deadline, int(lengths[0]))
+        if length is not None:
+            count.add(length)
+            body = _exactly(connection, deadline, length)
         elif codings:
-            body = _chunked(connection, deadline)
+            body = _chunked(connection, deadline, count)
         else:
-            body, keep = _to_end(connection, deadline), False
+            body, keep = _to_end(connection, deadline, count), False
+    except _Above as above:
+        return Oversized(status, above.limit, length), False
     except _Ended as error:
         raise _Outside(f"the body ended early: {error}") from None
     return Response(status, body), keep
@@ -957,25 +1048,30 @@ def _exactly(connection: _Connection, deadline: float | None, size: int) -> byte
     return body
 
 
-def _chunked(connection: _Connection, deadline: float | None) -> bytes:
+def _chunked(connection: _Connection, deadline: float | None, count: _Count) -> bytes:
     parts: list[bytes] = []
     while True:
         line = _line(connection, deadline)
         size_line = _CHUNK_SIZE.fullmatch(line)
         if size_line is None:
             raise _Outside(f"a chunk-size line is not admitted: {line!r}")
+        count.add(len(line) + 2)
         size = int(size_line[1], 16)
         if size == 0:
-            _section(connection, deadline)
+            _section(connection, deadline, count)
             return b"".join(parts)
+        # A chunk is its data and the CRLF after it (RFC 9112, section 7.1).
+        count.add(size + 2)
         parts.append(_exactly(connection, deadline, size))
         if _line(connection, deadline):
             raise _Outside("a chunk's data is not followed by CRLF")
 
 
-def _to_end(connection: _Connection, deadline: float | None) -> bytes:
-    while _fill(connection, deadline):
-        pass
+def _to_end(connection: _Connection, deadline: float | None, count: _Count) -> bytes:
+    # What came with the header section is the body's start.
+    count.add(len(connection.buffer))
+    while received := _fill(connection, deadline):
+        count.add(received)
     body = bytes(connection.buffer)
     connection.buffer.clear()
     return body

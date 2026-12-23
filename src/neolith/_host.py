@@ -19,10 +19,11 @@ warning is logged. It then builds the paths the host answers itself and
 the OpenAPI document of the provided contracts (``neolith._endpoint``); a
 document that cannot be built is a fault of neolith, which stops set-up. A
 set-up that passes publishes its table, with the
-request deadline read from ``NEOLITH``, on the ``neolith`` app config that
-ran it, so the table and the implementation instances belong to
-that set-up: a later set-up in the same process builds its own, and when an
-``override_settings`` ends, Django restores the earlier config and its table.
+request deadline and the limit on a remote provider's response read from
+``NEOLITH``, on the ``neolith`` app config that ran it, so the table and the
+implementation instances belong to that set-up: a later set-up in the same
+process builds its own, and when an ``override_settings`` ends, Django restores
+the earlier config and its table.
 
 State the host owns (CONTRIBUTING K6), all of it guarded by one lock:
 
@@ -33,9 +34,10 @@ State the host owns (CONTRIBUTING K6), all of it guarded by one lock:
   and the next set-up that installs its app reports it again (ADR 0029);
 - the hosted apps of the first set-up that passed, since a process hosts one
   set of apps (ADR 0022 Decision 5);
-- the ``NEOLITH`` that first set-up checked, without ``REQUEST_DEADLINE``,
-  which an override of ``NEOLITH`` is compared with: only the request
-  deadline may change after set-up (ADR 0022 Decision 3).
+- the ``NEOLITH`` that first set-up checked, without ``REQUEST_DEADLINE``
+  and ``REMOTE_REPLY_MAX_SIZE``, which an override of ``NEOLITH`` is compared
+  with: only those two may change after set-up (ADR 0022 Decision 3, ADR 0039
+  Decision 6).
 
 The first set-up in a process also compares the settings Django holds with
 what the host builds for the installed declarations and ``settings.NEOLITH``
@@ -43,7 +45,8 @@ what the host builds for the installed declarations and ``settings.NEOLITH``
 A receiver of ``setting_changed`` refuses an override of ``DATABASES`` or
 ``DATABASE_ROUTERS`` after set-up, and an override of ``NEOLITH`` that the
 builder's table refuses or that changes a key other than
-``REQUEST_DEADLINE``; the request deadline follows an override that passes.
+``REQUEST_DEADLINE`` and ``REMOTE_REPLY_MAX_SIZE``; both follow an override that
+passes.
 """
 
 import contextlib
@@ -119,6 +122,9 @@ class Host:
     # The deadline of a request root, in seconds from the request's start, or
     # None for none: NEOLITH["REQUEST_DEADLINE"] as set-up checked it.
     request_deadline: float | None = _checks.DEFAULT_REQUEST_DEADLINE
+    # The most bytes of a remote provider's response body this host reads, or
+    # None for no limit: NEOLITH["REMOTE_REPLY_MAX_SIZE"] as set-up checked it.
+    reply_limit: int | None = _http.BODY_LIMIT
     # The warnings set-up logged, which Boot does not log again.
     warned: frozenset[str] = frozenset()
     # The principal backends set-up built, in order (ADR 0023), and the
@@ -155,9 +161,10 @@ _ONCE_INSTALLED: set[str] = set()
 _VALIDATING: Final = contextvars.ContextVar[str | None]("_VALIDATING", default=None)
 # The hosted apps of the first set-up that passed: label to config class.
 _first: Mapping[str, type[AppConfig]] | None = None
-# The NEOLITH the first set-up checked, without REQUEST_DEADLINE.
+# The NEOLITH the first set-up checked, without the keys that follow an
+# override.
 _first_neolith: Mapping[str, object] | None = None
-_DEADLINE_KEY: Final = "REQUEST_DEADLINE"
+_FOLLOWING: Final = frozenset({"REQUEST_DEADLINE", _http_transport.REPLY_KEY})
 # The settings that cannot change after set-up, besides NEOLITH's keys.
 _FIXED: Final = ("DATABASES", "DATABASE_ROUTERS")
 
@@ -303,7 +310,7 @@ def set_up(config: AppConfig) -> None:
             _first = types.MappingProxyType(dict(hosted))
             neolith: dict[str, object] = getattr(settings, "NEOLITH", {})
             _first_neolith = types.MappingProxyType(
-                {k: v for k, v in neolith.items() if k != _DEADLINE_KEY}
+                {key: item for key, item in neolith.items() if key not in _FOLLOWING}
             )
         warned = frozenset(
             m.msg for m in found if m.level == checks.WARNING and not m.is_silenced()
@@ -316,6 +323,7 @@ def set_up(config: AppConfig) -> None:
             host,
             connectors=_remote(config, host.connectors, configs, callers),
             request_deadline=deadline,
+            reply_limit=_checks.reply_limit(getattr(settings, "NEOLITH", {})),
             warned=warned,
             principals=principals,
             vary=_principal.vary_of(principals),
@@ -575,13 +583,22 @@ def _remote(
         declaration = required[identity].declaration
         transports = [
             _http_transport.HTTPTransport(
-                declaration, pools.pool(_http.Origin.parse(url)), callers
+                declaration, pools.pool(_http.Origin.parse(url)), callers, reply_limit
             )
             for url in listed
         ]
         chosen.setdefault(identity, Bound(declaration, *transports))
     weakref.finalize(config, pools.close)
     return types.MappingProxyType(chosen)
+
+
+def reply_limit() -> int | None:
+    """This host's limit on a remote provider's response body, which a
+    transport asks for at each call, so that a call made inside an override
+    of ``NEOLITH`` is held to the override's (ADR 0039 Decision 6).
+    """
+    host, _ = _table()
+    return _http.BODY_LIMIT if host is None else host.reply_limit
 
 
 def _setting_changed(
@@ -607,7 +624,7 @@ def _setting_changed(
     problems = _checks.neolith_problems(value, hosted)
     if not problems:
         given: dict[str, object] = value  # type: ignore[assignment]  # checked
-        others = {k: v for k, v in given.items() if k != _DEADLINE_KEY}
+        others = {key: item for key, item in given.items() if key not in _FOLLOWING}
         problems = [
             f'NEOLITH["{key}"]: cannot change after set-up'
             for key in sorted(baseline.keys() | others.keys())
@@ -622,9 +639,15 @@ def _setting_changed(
     config = global_apps.app_configs.get(_LABEL)
     host = _host_of(config)
     deadline = _checks.request_deadline(value)  # type: ignore[arg-type]
-    if host is not None and host.request_deadline != deadline:
+    limit = _checks.reply_limit(value)  # type: ignore[arg-type]
+    if host is not None and (host.request_deadline, host.reply_limit) != (
+        deadline,
+        limit,
+    ):
         setattr(
-            config, _HOST_ATTR, dataclasses.replace(host, request_deadline=deadline)
+            config,
+            _HOST_ATTR,
+            dataclasses.replace(host, request_deadline=deadline, reply_limit=limit),
         )
 
 
