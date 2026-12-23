@@ -9,6 +9,7 @@ it refuses a description it does not read.
 import json
 import math
 from collections.abc import Callable
+from datetime import date
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 
@@ -121,6 +122,15 @@ _REACHED: dict[str, tuple[object, list[Callable[[Any], bool]]]] = {
         [
             lambda v: v == math.nextafter(-1.5, 0),
             lambda v: v == math.nextafter(1.5, 0),
+        ],
+    ),
+    "date": (
+        date,
+        [
+            lambda v: v.year < 1000,
+            lambda v: v.year >= 2000,
+            lambda v: v.month == 1,
+            lambda v: v.month > 1,
         ],
     ),
     "text": (str, [lambda v: v == "", lambda v: len(v) > 3, lambda v: not v.isascii()]),
