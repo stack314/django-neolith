@@ -86,7 +86,7 @@ class InventoryConfig(NeolithAppConfig):
     )
     resources = ("database",)
 
-# in a caller
+# in a caller, whose declaration has requires = (Inventory,)
 inventory = connect("inventory.v1")
 try:
     reply = inventory.reserve(ReserveRequest(sku="A1", qty=2))
