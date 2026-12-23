@@ -14,6 +14,7 @@ from collections.abc import Iterator
 
 import pytest
 
+from tests import loopback
 from tests.scripted_providers import (
     BOUND,
     DECLARED,
@@ -327,6 +328,6 @@ def test_started_closes_every_provider_and_its_threads(journal: Journal) -> None
         connection.sendall(raw())
         assert read_response(connection)[0] == 200
     assert all(not thread.is_alive() for thread in b._threads)
-    with pytest.raises(ConnectionRefusedError):
+    with loopback.refusing(port(b)), pytest.raises(ConnectionRefusedError):
         socket.create_connection(("127.0.0.1", port(b)), BOUND)
     assert journal.errors == []

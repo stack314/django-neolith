@@ -56,11 +56,14 @@ Changelog = "https://github.com/stack314/django-neolith/blob/main/CHANGELOG.md"
 # grimp: the boundary check's import edges are compared with grimp's on
 # Django's package (ADR 0030). Test only; pinned so its reading cannot drift,
 # and only where it ships wheels, CPython 3.11 to 3.15.
+# pytest-xdist: CI runs the suite in parallel with it, and only when asked
+# with -n (ADR 0043). Test only.
 test = [
     "pytest>=8.4",
     # The workflow lint reads the workflows with it (scripts/workflow_lint.py).
     "pyyaml==6.0.4",
     "pytest-django>=4.11",
+    "pytest-xdist>=3.9",
     "packaging>=25",
     "markdown-it-py==4.2.0",
     "hypothesis>=6.170",

@@ -15,7 +15,7 @@ from collections.abc import Callable
 import pytest
 
 import neolith
-from neolith import ContractError
+from neolith import ContractError, _context, _http
 from tests.conformance.contract.conftest import OverBoth, balance_of
 from tests.host_apps.reference.contract import Deposit, Empty, Seen
 
@@ -33,8 +33,14 @@ PARITY = pytest.mark.spec("CNF-1", "HTTP-1")
     ids=["none", "ten", "half a second", "above the cap", "far above the cap"],
 )
 def test_the_provider_sees_a_deadline_only_when_the_scope_has_one(
-    over_both: OverBoth, timeout: float | None
+    over_both: OverBoth, monkeypatch: pytest.MonkeyPatch, timeout: float | None
 ) -> None:
+    # The clock stands still, so a busy machine does not use up the half
+    # second on the way (T3). The client's own clock stands before it: the
+    # time left there is a real wait for the answer.
+    at = _context.now()
+    monkeypatch.setattr(_context, "now", lambda: at)
+    monkeypatch.setattr(_http, "_now", lambda: at - 10)
     replies: list[object] = []
 
     def case() -> object:

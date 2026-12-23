@@ -19,6 +19,7 @@ the two tests that run catalog change the databases, and nothing else, in the
 host modules of their copy of the example.
 """
 
+import contextlib
 import hashlib
 import json
 import re
@@ -35,7 +36,7 @@ from typing import Any
 import pytest
 from markdown_it import MarkdownIt
 
-from tests import databases, serving
+from tests import databases, loopback, serving
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 GUIDE = EXAMPLES / "README.md"
@@ -231,7 +232,8 @@ def test_one_app_code_attached_and_detached(
         detached_replies = requests(lending)
         # The guide's last claim: with catalog stopped, hold is unavailable.
         catalog.stop()
-        stopped = lending.request("POST", f"/holds/{ISBN}")
+        with loopback.refusing(port):
+            stopped = lending.request("POST", f"/holds/{ISBN}")
         lending.stop()
     finally:
         for host in hosts:
@@ -419,6 +421,7 @@ def test_both_at_once_moves_only_an_idempotent_call(
         host.serving()
         return host
 
+    gone = contextlib.ExitStack()  # keeps A's port once A has stopped
     try:
         # One database for A and B, migrated once before either starts.
         runs.once(*BOTH[0], data)
@@ -444,6 +447,7 @@ def test_both_at_once_moves_only_an_idempotent_call(
 
         # With A stopped, find moves to B, and B shows A's hold: one database.
         a.stop()
+        gone.enter_context(loopback.refusing(a.port))
         first = c
         status, body = c.request("GET", f"/titles/{ISBN}")
         assert (status, json.loads(body)["copies_free"]) == (200, 0)
@@ -490,6 +494,7 @@ def test_both_at_once_moves_only_an_idempotent_call(
         assert _count(b, "POST /catalog/v1/hold") == 1, b.printed()
         assert _count(b, "POST /catalog/v1/find") == 3, b.printed()
     finally:
+        gone.close()
         for host in hosts:
             host.close()
 

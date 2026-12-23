@@ -51,6 +51,17 @@ strings is recorded as ``error``: its record of what it verified is broken.
 The markers are read from pytest itself, so they apply however they are
 attached: on the test, its class, the module's ``pytestmark`` or a parameter
 set. A test runs at most one conformance case.
+
+With pytest-xdist (``-n``, ADR 0043), the workers collect and run the tests and
+the process that started them, the controller, writes the report. Each worker
+hands over what it collected at the end of its session, and the outcomes reach
+the controller as pytest's own test reports.
+
+The report has every test or none. When the collection was cut short (a marker
+with bad arguments, Ctrl-C) or a file could not be collected, the report is left
+empty and the run fails, so the checker refuses it. With workers, that is also
+so when a worker dies before it hands over, two workers collected different
+tests, or ``--dist each`` gives a test several outcomes.
 """
 
 from __future__ import annotations
@@ -61,10 +72,13 @@ import platform
 import stat
 from importlib import metadata
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 FORMAT = 2
+# Where a pytest-xdist worker puts what it collected, in ``workeroutput``.
+HANDED_OVER = "spec_trace_collected"
 PACKAGES = ("django-neolith", "Django")
 
 
@@ -158,11 +172,38 @@ class _Recorder:
     def __init__(self, config: pytest.Config) -> None:
         self.value: str | None = config.getoption("--spec-report")
         self.path: Path | None = None
+        # xdist sets workerinput on the config of a worker, and only there.
+        self.is_worker = hasattr(config, "workerinput")
+        self.each: bool = config.getoption("dist", "no") == "each"
+        # What this process collected; the controller collects nothing.
         self.tests: dict[str, dict[str, object]] = {}
+        # Whether ``tests`` has every collected test.
+        self.collected = False
+        # How each reported test ended, whether or not it is in the report.
+        self.ended: dict[str, dict[str, object]] = {}
+        # What each worker the controller started handed over, by worker.
+        self.workers: dict[str, dict[str, dict[str, object]] | None] = {}
+        self.refused: str | None = None
+        self.uncollected: list[str] = []
 
     def pytest_sessionstart(self, session: pytest.Session) -> None:
-        if self.value is not None:
+        if self.value is not None and not self.is_worker:
             self.path = _emptied(self.value)
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_configure_node(self, node: Any) -> None:  # noqa: ANN401
+        """In the controller: a worker is about to start."""
+        self.workers[node.gateway.id] = None
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_testnodedown(self, node: Any) -> None:  # noqa: ANN401
+        """In the controller: a worker ended. One that died sent no output."""
+        output = getattr(node, "workeroutput", None) or {}
+        self.workers[node.gateway.id] = output.get(HANDED_OVER)
+
+    def pytest_collectreport(self, report: pytest.CollectReport) -> None:
+        if report.failed:
+            self.uncollected.append(report.nodeid)
 
     def record(self, item: pytest.Item) -> None:
         """Note the IDs and case of an item, with the outcome "not run" for now."""
@@ -195,11 +236,11 @@ class _Recorder:
     def pytest_collection_modifyitems(self, items: list[pytest.Item]) -> None:
         for item in items:
             self.record(item)
+        # Not in pytest_collection_finish: pytest calls that after an error too.
+        self.collected = True
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
-        entry = self.tests.get(report.nodeid)
-        if entry is None:
-            return
+        entry = self.ended.setdefault(report.nodeid, {})
         expected_to_fail = hasattr(report, "wasxfail")
         if report.when == "call":
             if report.passed:
@@ -220,10 +261,59 @@ class _Recorder:
             elif outcomes is not None:
                 entry["outcome"] = "error"
 
+    def _gathered(self) -> dict[str, dict[str, object]] | None:
+        """What was collected, here or by every worker; None, with the reason
+        in ``refused``, if that is not known or is not every test.
+        """
+        if not self.workers and not self.collected:
+            self.refused = "the collection was cut short"
+            return None
+        if self.workers and self.each:
+            self.refused = "--dist each runs a test once in each worker"
+            return None
+        silent = [name for name, tests in self.workers.items() if tests is None]
+        if silent:
+            self.refused = "no record from worker " + ", ".join(silent)
+            return None
+        # xdist reports a worker whose tests have other names as a failed
+        # collection named after the worker.
+        files = [name for name in self.uncollected if name not in self.workers]
+        if files:
+            self.refused = "could not collect " + ", ".join(files)
+            return None
+        if not self.workers:
+            return self.tests
+        first, *others = [tests for tests in self.workers.values() if tests is not None]
+        if self.uncollected or any(other != first for other in others):
+            self.refused = "the workers collected different tests"
+            return None
+        return first
+
     def pytest_sessionfinish(self, session: pytest.Session) -> None:
+        if self.is_worker:
+            output: dict[str, object] = getattr(session.config, "workeroutput")  # noqa: B009
+            output[HANDED_OVER] = self.tests if self.collected else None
+            return
         if self.path is None:
             return
-        report = {"format": FORMAT, "environment": environment(), "tests": self.tests}
+        tests = self._gathered()
+        if tests is None:
+            if session.exitstatus == pytest.ExitCode.OK:
+                session.exitstatus = pytest.ExitCode.INTERNAL_ERROR
+            return
+        for name, ended in self.ended.items():
+            if name in tests:
+                tests[name].update(ended)
+        report = {"format": FORMAT, "environment": environment(), "tests": tests}
         self.path.write_text(
             json.dumps(report, indent=1, sort_keys=True) + "\n", encoding="utf-8"
         )
+
+    def pytest_terminal_summary(
+        self, terminalreporter: pytest.TerminalReporter
+    ) -> None:
+        if self.refused is not None:
+            terminalreporter.write_line(
+                f"ERROR: --spec-report: {self.refused}; the report is left empty",
+                red=True,
+            )

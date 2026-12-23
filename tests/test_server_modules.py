@@ -575,11 +575,22 @@ def test_two_threads_that_import_a_server_module_share_one_build(
 @pytest.mark.spec("APP-38")
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="the platform has no fork")
 def test_a_handler_built_before_a_fork_answers_on_both_sides(migrated: Site) -> None:
-    """As under a server that loads its application, then forks its workers."""
+    """As under a server that loads its application, then forks its workers.
+
+    The build joins the thread it reads the databases on. Python warns at a fork
+    by the kernel's count of threads, which can still hold one just joined (T3),
+    so the script counts the threads itself and leaves that warning out.
+    """
     shown = run(
         migrated,
         """
+        import threading, warnings
+
         handler = load("wsgi")
+        assert threading.enumerate() == [threading.main_thread()]
+        warnings.filterwarnings(
+            "ignore", "This process .* is multi-threaded", DeprecationWarning
+        )
         read, write = os.pipe()
         child = os.fork()
         if child == 0:

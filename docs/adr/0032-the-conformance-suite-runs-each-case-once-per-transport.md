@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - Narrowed by [0037](0037-the-example-apps-show-a-change-of-mode.md) (Decision 3)
+- Narrowed by [0043](0043-ci-runs-the-suite-in-parallel-and-the-default-stays-serial.md) (Decisions 1 and 2)
 - **Accepted:** 2026-11-19
 - **Date:** 2026-11-18; reconciled with the routing record 2026-11-19
 - **Narrows:** [0028](0028-the-http-transport-uses-the-standard-library-only.md) (Decision 9's live server, Decision 5 here). 0028 gains `Narrowed by 0032 (Decision 5)` under its status (D2).
