@@ -21,6 +21,7 @@ from wsgiref.util import setup_testing_defaults
 import pytest
 from django.contrib.auth import get_user_model
 from django.contrib.auth import middleware as auth_middleware
+from django.contrib.sessions.backends.base import SessionBase
 from django.contrib.sessions.models import Session
 from django.core.cache import cache
 from django.core.exceptions import ImproperlyConfigured
@@ -245,10 +246,11 @@ def users(site: None) -> dict[str, str]:
 
 class Reads:
     """Counts how often Django's ``AuthenticationMiddleware`` reads the
-    request's user, sync or async."""
+    request's user, sync or async, and how often the content of a session
+    is read, sync or async."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.count = 0
+        self.count = self.sessions = 0
         auth: Any = auth_middleware.auth  # type: ignore[attr-defined]
         sync, asynchronous = auth_middleware.get_user, auth.aget_user
 
@@ -262,6 +264,20 @@ class Reads:
 
         monkeypatch.setattr(auth_middleware, "get_user", counted)
         monkeypatch.setattr(auth, "aget_user", acounted)
+
+        base: Any = SessionBase
+        content, acontent = base._session.fget, base._aget_session
+
+        def opened(session: Any) -> Any:  # noqa: ANN401
+            self.sessions += 1
+            return content(session)
+
+        async def aopened(session: Any) -> Any:  # noqa: ANN401
+            self.sessions += 1
+            return await acontent(session)
+
+        monkeypatch.setattr(base, "_session", property(opened))
+        monkeypatch.setattr(base, "_aget_session", aopened)
 
 
 # Case 9: cost, and a streamed body
@@ -277,7 +293,7 @@ def test_a_page_that_makes_no_call_reads_no_user_and_gains_no_vary(
     with override_settings(MIDDLEWARE=_middleware(mode)):
         served = serve(mode, f"/principal/{view}/", {"Cookie": users["first"]})
     assert served.body == b"quiet"
-    assert reads.count == 0
+    assert reads.count == reads.sessions == 0
     assert served.vary == []
 
 
@@ -799,9 +815,9 @@ def test_a_view_that_asks_and_makes_no_call_gets_the_names_and_reads_no_user(
 ) -> None:
     reads = Reads(monkeypatch)
     with override_settings(MIDDLEWARE=_middleware(mode)):
-        served = serve(mode, f"/principal/{view}/", {"Cookie": users["first"]})
-    assert served.body == b"quiet"
-    assert reads.count == 0
+        served = serve(mode, f"/principal/{view}/word/", {"Cookie": users["first"]})
+    assert served.body == b"word"
+    assert reads.count == reads.sessions == 0
     assert served.vary == ["authorization", "cookie"]
 
 

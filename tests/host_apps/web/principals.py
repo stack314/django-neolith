@@ -176,14 +176,14 @@ async def avary_template(request: HttpRequest) -> TemplateResponse:
 
 
 @vary_on_principal
-def vary_quiet(request: HttpRequest) -> HttpResponse:
-    """Asks for the names and makes no call."""
-    return HttpResponse(b"quiet")
+def vary_quiet(request: HttpRequest, word: str) -> HttpResponse:
+    """Asks for the names, makes no call, and shows its URL's argument."""
+    return HttpResponse(word)
 
 
 @vary_on_principal
-async def avary_quiet(request: HttpRequest) -> HttpResponse:
-    return HttpResponse(b"quiet")
+async def avary_quiet(request: HttpRequest, word: str) -> HttpResponse:
+    return HttpResponse(word)
 
 
 @cache_page(60)

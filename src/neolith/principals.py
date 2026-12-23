@@ -250,7 +250,8 @@ def vary_on_principal[F: Callable[..., Any]](view: F) -> F:
     """Add the request inputs of the host's principal backends to ``Vary``
     at the view, for a view under a cache that stores there (ADR 0042).
 
-    Put it inside the cache, on a view whose page the principal may shape::
+    Put it on a view whose page the principal may shape, directly inside the
+    cache and outside any other decorator that may answer the request itself::
 
         @cache_page(60)
         @vary_on_principal
@@ -261,8 +262,8 @@ def vary_on_principal[F: Callable[..., Any]](view: F) -> F:
     are the ones the principal middleware adds, whichever backends the
     deployer lists. Every response the view returns gets them, whether or not
     the view made a contract call. With ``*`` among them Django's caches store
-    nothing; with no backend nothing is added. The decorator reads nothing of
-    the request and looks for no principal.
+    nothing, from Django 5.2.14 and 6.0.5; with no backend nothing is added.
+    The decorator reads nothing of the request and looks for no principal.
 
     The rule is about requests, not about principals:
 
@@ -272,11 +273,13 @@ def vary_on_principal[F: Callable[..., Any]](view: F) -> F:
     - a stored page is served to a request with an ended session's cookie
       until the entry expires;
     - a header that a backend reads and does not declare is not added;
-    - before 6.1, Django joins the values of the headers with nothing between
-      them when it builds the key of a stored page (ticket 37101), so with two
-      or more declared headers, ``1`` and ``11`` get the page stored for
-      ``11`` and ``1``. A backend whose header values can meet that way
-      declares ``*`` there.
+    - before 6.1, Django joins the values of all the headers in ``Vary`` with
+      nothing between them when it builds the key of a stored page (ticket
+      37101), so two requests can get one stored page: ``1`` and ``11`` get
+      the page of ``11`` and ``1``. One declared header is enough, since
+      other backends, the view and Django itself (``Authorization``) add
+      names too. A backend that reads a header whose value is not a secret,
+      such as a user name a proxy sets, declares ``*`` there.
 
     Outside the cache the decorator runs too late for a plain response, which
     the cache has stored by then; the host cannot check the order. A cached

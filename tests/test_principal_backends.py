@@ -689,6 +689,28 @@ def test_two_declared_headers_run_together_in_the_cache_before_django_6_1() -> N
     assert ran == (apart if django.VERSION >= (6, 1) else apart[:1])
 
 
+@pytest.mark.parametrize("union", [("x-user",), ("*",)])
+def test_one_declared_header_runs_together_with_the_one_django_adds(
+    union: tuple[str, ...],
+) -> None:
+    """The same before 6.1 with one declared header: Django adds
+    ``Authorization`` to ``Vary`` itself when the request has one, and the
+    client chooses its value. A backend that declares ``*`` there is safe.
+    """
+    view, ran = _toy(union)
+    cache.clear()
+    for headers in (
+        {"X-User": "ab"},
+        {"X-User": "b", "Authorization": "any"},
+        {"X-User": "b", "Authorization": "a"},
+    ):
+        response = view(RequestFactory().get("/toy/", headers=headers))
+    cache.clear()
+    apart = django.VERSION >= (6, 1) or union == ("*",)
+    assert ran == (["ab", "b", "b"] if apart else ["ab", "b"])
+    assert response.content == (b"b" if apart else b"ab")
+
+
 @pytest.mark.spec("APP-72")
 @pytest.mark.parametrize("mode", ["sync", "async"])
 def test_a_decorated_view_reads_the_host_s_union_each_time_it_runs(
