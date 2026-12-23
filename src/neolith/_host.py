@@ -176,7 +176,7 @@ class HostConfig(AppConfig):
     name = _LABEL
     label = _LABEL
     default = True
-    verbose_name = "neolith"
+    verbose_name: str = "neolith"
 
     def __init__(self, app_name: str, app_module: types.ModuleType | None) -> None:
         super().__init__(app_name, app_module)
