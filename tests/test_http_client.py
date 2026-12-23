@@ -2068,9 +2068,14 @@ class Resolver:
 
     One that ends with a failure names its place in the order they began, so a
     test can tell whose failure a call took.
+
+    The client's clock stands at ``at``. So a call that is to give up has its
+    time at its wait for the name, however long the machine takes to get there
+    (T3).
     """
 
     def __init__(self, address: tuple[object, ...]) -> None:
+        self.at = now()
         self.address = address
         self.held: list[Held] = []
         self.changed = threading.Condition()
@@ -2101,10 +2106,8 @@ class Resolver:
 
     def fill(self, pool: Pool, count: int = 4) -> None:
         """Leave ``count`` resolutions running that no call waits on."""
-        for _ in range(10 * count):  # a slow machine can end one before it begins
-            if len(pool._running) == count:
-                break
-            assert fails(pool, deadline=now() + 0.05).kind == "timeout"
+        for _ in range(count):
+            assert fails(pool, deadline=self.at + 0.05).kind == "timeout"
         assert len(pool._running) == count
         self.began(count)
         assert pool._lookup is None
@@ -2176,6 +2179,7 @@ def resolver(
         counted.done = CountingEvent()
         return counted
 
+    monkeypatch.setattr(_http, "_now", lambda: made.at)
     monkeypatch.setattr(_http, "_getaddrinfo", made)
     monkeypatch.setattr(_http, "_Lookup", lookup)
     monkeypatch.setattr(CountingEvent, "waiting", 0)
@@ -2197,7 +2201,7 @@ def test_calls_that_give_up_leave_at_most_four_resolutions(
     resolver: Resolver, capped: Pool
 ) -> None:
     for _ in range(12):
-        error = fails(capped, deadline=now() + 0.05)
+        error = fails(capped, deadline=resolver.at + 0.05)
         assert (error.kind, error.message, error.phase) == (
             "timeout",
             _NOT_SENT,
@@ -2213,7 +2217,7 @@ def test_a_call_with_no_deadline_made_while_four_run_ends_at_its_connect_bound(
 ) -> None:
     resolver.fill(capped)
     with pytest.raises(ClientError) as raised:
-        exchange(capped, TARGET, lambda: FIELDS, BODY, None, now() + 0.1)
+        exchange(capped, TARGET, lambda: FIELDS, BODY, None, resolver.at + 0.1)
     assert raised.value.kind == "unavailable"
     assert "could not be reached: no connection within 0.1 s" in raised.value.message
     resolver.began(4)
@@ -2315,7 +2319,7 @@ def test_each_origin_gets_four_resolutions(resolver: Resolver, capped: Pool) -> 
     other = Pool(Origin.parse("http://orders.test"))
     resolver.fill(capped)
     for _ in range(12):
-        assert fails(other, deadline=now() + 0.05).kind == "timeout"
+        assert fails(other, deadline=resolver.at + 0.05).kind == "timeout"
     resolver.began(8)
     assert (len(capped._running), len(other._running)) == (4, 4)
     other.close()
@@ -2339,7 +2343,7 @@ def test_a_forked_child_counts_its_resolutions_from_zero(
             CountingEvent.changed = threading.Condition()
             if not capped._running and capped._first is None:
                 resolver.fill(capped)
-                fails(capped, deadline=now() + 0.05)
+                fails(capped, deadline=resolver.at + 0.05)
                 resolver.began(4)
                 status = 0
         finally:
@@ -2422,7 +2426,7 @@ def test_a_call_whose_time_is_up_when_the_first_to_end_fails_starts_none(
     resolver: Resolver, capped: Pool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     late = threading.Event()
-    monkeypatch.setattr(_http, "_now", lambda: now() + (60 if late.is_set() else 0))
+    monkeypatch.setattr(_http, "_now", lambda: resolver.at + 60 * late.is_set())
     resolver.fill(capped)
     caller = Caller(capped)
     waits(1)
