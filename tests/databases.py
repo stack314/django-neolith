@@ -48,6 +48,15 @@ _RECORDS = {
     ),
 }
 
+# A server's schema, which its rows do not show: a column added to an empty
+# table, an index, a view.
+_COLUMNS = (
+    "SELECT table_name, column_name, data_type, is_nullable, column_default "
+    "FROM information_schema.columns WHERE table_schema = 'public' "
+    "ORDER BY table_name, ordinal_position"
+)
+_INDEXES = "SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' ORDER BY 1"
+
 
 def server(environ: Mapping[str, str]) -> tuple[str, str] | None:
     """The host and port of the server ``environ`` asks for, or ``None``
@@ -179,17 +188,22 @@ def touched(entry: Mapping[str, Any]) -> bool:
 
 def content(entry: Mapping[str, Any]) -> object:
     """What the database holds, to compare with itself later: the bytes of a
-    SQLite file; on the server, each table's rows, each with the transaction
-    that wrote it, so a row written again counts as a change."""
+    SQLite file; on the server, the columns of each table and view, the
+    indexes, and each table's rows, each with the transaction that wrote it,
+    so a row written again counts as a change."""
     if entry["ENGINE"] == SQLITE:
         return Path(entry["NAME"]).read_bytes()
-    return {
-        table: rows(
-            entry,
-            f'SELECT t.xmin::text, t::text FROM "{table}" t ORDER BY 2',  # noqa: S608
-        )
-        for table in tables(entry)
-    }
+    return (
+        rows(entry, _COLUMNS),
+        rows(entry, _INDEXES),
+        {
+            table: rows(
+                entry,
+                f'SELECT t.xmin::text, t::text FROM "{table}" t ORDER BY 2',  # noqa: S608
+            )
+            for table in tables(entry)
+        },
+    )
 
 
 def record(

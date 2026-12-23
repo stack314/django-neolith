@@ -75,6 +75,16 @@ def test_each_label_gets_a_database_of_its_own_where_the_run_asks_for_it(
         assert databases.content(one) == before
         databases.record(one, [("app", "0001_initial")], again=True)
         assert databases.content(one) != before
+        # So does a change of the schema that touches no row.
+        databases.execute(one, "CREATE TABLE bare (id integer)")
+        for change in (
+            "ALTER TABLE bare ADD COLUMN more integer",
+            "CREATE INDEX bare_more ON bare (more)",
+            "CREATE VIEW seen AS SELECT id FROM bare",
+        ):
+            before = databases.content(one)
+            databases.execute(one, change)
+            assert databases.content(one) != before
     if given.vendor != "sqlite":
         with pytest.raises(OperationalError):
             databases.tables(one)
@@ -92,14 +102,25 @@ def test_the_server_job_runs_the_marked_tests_on_the_server_it_starts() -> None:
     assert tests["run"] == "python -m pytest -m data_path"
     address = databases.server(tests["env"])
     assert address is not None
+    # Neither the job nor its step is skipped, or passes when it fails.
+    for part in (workflow["jobs"]["postgres"], tests):
+        assert not {"if", "continue-on-error"} & set(part)
     host, port = address
     assert host == "127.0.0.1"
     assert workflow["jobs"]["postgres"]["services"]["postgres"]["ports"] == [
         f"{port}:5432"
     ]
+    assert not {databases.DATABASE, databases.SERVER} & set(workflow.get("env", {}))
     # No other job selects tests or names a server: each runs them on SQLite.
     others = [step for steps in ran.values() for step in steps]
     assert others
     for step in others:
         assert " -m data_path" not in step["run"]
         assert not {databases.DATABASE, databases.SERVER} & set(step.get("env", {}))
+
+
+@pytest.mark.parametrize("name", ["app_database", "boot", "examples", "run"])
+def test_each_file_of_the_data_path_keeps_marked_tests(name: str) -> None:
+    """The server's job passes with fewer tests as it does with all."""
+    text = (ROOT / "tests" / f"test_{name}.py").read_text(encoding="utf-8")
+    assert "@pytest.mark.data_path" in text.splitlines()
