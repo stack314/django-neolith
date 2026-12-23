@@ -25,6 +25,7 @@ The [changelog](project/changelog.md) lists every change, and the [roadmap](proj
 ## Where to read next
 
 - [Concepts](concepts/index.md): apps, contracts, connectors and modes.
+- [Limits](limits.md): what this version does not do, and what to do today.
 - [API reference](reference/index.md): every name the `neolith` package exports.
 - [Specification](spec/index.md): what any implementation does, with an ID for each requirement.
 - [Decision records](adr/index.md): why the design is as it is.
@@ -34,6 +35,7 @@ The [changelog](project/changelog.md) lists every change, and the [roadmap](proj
 :hidden:
 
 concepts/index
+limits
 reference/index
 spec/index
 adr/index
