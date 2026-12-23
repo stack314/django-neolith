@@ -21,6 +21,15 @@ from tests import serving
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 LENDING_TESTS = EXAMPLES / "lending_tests"
+# What the test may import besides neolith's public names: of catalog, the
+# contract alone (K8), and nothing from this suite.
+OTHER_MODULES = {
+    "catalog.contracts",
+    "django.test",
+    "lending_tests.catalog.services",
+    "pytest",
+    "secrets",
+}
 
 
 def test_lending_s_own_test_passes_against_the_stand_in(tmp_path: Path) -> None:
@@ -70,6 +79,34 @@ def _is_public(module: str, name: str) -> bool:
     return not name or name in names or (module, name) == ("neolith", "testing")
 
 
+def _reaches_past(source: str) -> list[str]:
+    """What ``source`` reaches without importing it from neolith: each module
+    outside ``OTHER_MODULES``, each underscore name it reads but does not
+    define, and each string that spells a path with an underscore name in it,
+    as ``getattr`` and ``monkeypatch`` take.
+    """
+    nodes = list(ast.walk(ast.parse(source)))
+    defined = {node.name for node in nodes if isinstance(node, ast.FunctionDef)}
+    modules: list[str] = []
+    names: list[str] = []
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            modules += [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            modules.append("." * node.level + (node.module or ""))
+        elif isinstance(node, ast.Attribute):
+            names.append(node.attr)
+        elif isinstance(node, ast.Name) and node.id not in defined:
+            names.append(node.id)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            names.append(node.value)
+    return [
+        module
+        for module in modules
+        if module not in OTHER_MODULES and module.partition(".")[0] != "neolith"
+    ] + [name for name in names if re.fullmatch(r"(\w+\.)*_\w*(\.\w+)*", name)]
+
+
 def test_lending_s_own_test_uses_public_names_only() -> None:
     used = {
         path.relative_to(LENDING_TESTS).as_posix(): _neolith_imports(
@@ -95,6 +132,13 @@ def test_lending_s_own_test_uses_public_names_only() -> None:
         "conftest.py": [("neolith", "testing")],
         "settings.py": [("neolith.host", "build_settings")],
     }
+    past = {
+        path.relative_to(LENDING_TESTS).as_posix(): _reaches_past(
+            path.read_text(encoding="utf-8")
+        )
+        for path in sorted(LENDING_TESTS.rglob("*.py"))
+    }
+    assert {path: found for path, found in past.items() if found} == {}
 
 
 @pytest.mark.parametrize(
@@ -110,3 +154,21 @@ def test_lending_s_own_test_uses_public_names_only() -> None:
 def test_a_private_name_is_noticed(line: str) -> None:
     (entry,) = _neolith_imports(line)
     assert not _is_public(*entry)
+
+
+@pytest.mark.parametrize(
+    ("line", "found"),
+    [
+        ("testing._boot.boot_for_tests()", ["_boot"]),
+        ('getattr(testing, "_boot")', ["_boot"]),
+        ('monkeypatch.setattr("neolith._host.x", 1)', ["neolith._host.x"]),
+        ('__import__("neolith")', ["__import__"]),
+        ("from tests import serving", ["tests"]),
+        ("import tests.serving", ["tests.serving"]),
+        ("from . import catalog", ["."]),
+        ("import importlib", ["importlib"]),
+        ("from catalog.services import CatalogService", ["catalog.services"]),
+    ],
+)
+def test_a_way_past_the_public_names_is_noticed(line: str, found: list[str]) -> None:
+    assert _reaches_past(line) == found
