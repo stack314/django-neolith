@@ -18,15 +18,26 @@ import sys
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from types import TracebackType
+from typing import Any
 
 import pytest
 from django.test import override_settings
 from django.views.debug import ExceptionReporter
+from hypothesis import given
+from hypothesis import strategies as st
 
 from neolith import _http
 from neolith._connector import _LATE, _NOT_SENT
 from neolith._context import now
-from neolith._http import ClientError, Origin, Pool, Pools, Response, exchange
+from neolith._http import (
+    ClientError,
+    Origin,
+    Oversized,
+    Pool,
+    Pools,
+    Response,
+    exchange,
+)
 from tests import loopback
 from tests.http_peer import (
     BODY,
@@ -41,6 +52,7 @@ from tests.http_peer import (
     fails,
     hold,
     read_request,
+    refuses,
 )
 
 
@@ -439,6 +451,378 @@ def test_a_content_coding_is_never_undone(
         )
     )
     assert call(pool) == Response(200, coded)
+
+
+# A body above the limit (ADR 0039 Decisions 1 and 2)
+
+LENGTH = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n"
+CHUNKED = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+TO_END = b"HTTP/1.1 200 OK\r\n\r\n"
+LIMIT = 64
+# What the client may take from the socket past the limit: one line of
+# framing and one receive (ADR 0039 Decision 2).
+SLACK = 131072
+
+# Each response with a body of exactly 64 bytes after its header section, and
+# the body read from it.
+AT_THE_LIMIT = {
+    "a declared length": (LENGTH % 64 + b"a" * 64, b"a" * 64),
+    "one chunk": (CHUNKED + b"35\r\n" + b"a" * 53 + b"\r\n0\r\n\r\n", b"a" * 53),
+    "chunks of one byte": (
+        CHUNKED + b"1\r\na\r\n" * 9 + b"000000\r\n\r\n",
+        b"a" * 9,
+    ),
+    "a trailer section": (
+        CHUNKED + b"1\r\na\r\n0\r\nX-A: " + b"b" * 46 + b"\r\n\r\n",
+        b"a",
+    ),
+    "to the end of the connection": (TO_END + b"a" * 64, b"a" * 64),
+}
+
+
+@pytest.mark.spec("HTTP-48")
+@pytest.mark.parametrize(
+    ("response", "body"), AT_THE_LIMIT.values(), ids=AT_THE_LIMIT.keys()
+)
+def test_a_body_of_exactly_the_limit_is_read_and_one_a_byte_longer_is_refused(
+    provide: Callable[..., tuple[Pool, Provider]], response: bytes, body: bytes
+) -> None:
+    assert len(response.partition(b"\r\n\r\n")[2]) == LIMIT
+    pool, _ = provide(answer(response))
+    assert call(pool, limit=LIMIT) == Response(200, body)
+    pool, _ = provide(answer(response))
+    declared = 64 if b"Content-Length" in response else None
+    assert refuses(pool, LIMIT - 1) == Oversized(200, LIMIT - 1, declared)
+
+
+# Each response up to the byte at which the client refuses it for 64 bytes,
+# after which the provider sends nothing and keeps the connection open.
+REFUSED_AT = {
+    "a declared length": (LENGTH % 65, 65),
+    "a declared length of 18 digits": (LENGTH % (10**18 - 1), 10**18 - 1),
+    "a chunk's size": (
+        CHUNKED + b"20\r\n" + b"a" * 32 + b"\r\n20\r\n",
+        None,
+    ),
+    "a chunk's size, for the CRLF after its data": (CHUNKED + b"3b\r\n", None),
+    "a chunk's size of 16 digits": (CHUNKED + b"f" * 16 + b"\r\n", None),
+    "the size lines of one-byte chunks": (
+        CHUNKED + b"1\r\na\r\n" * 10 + b"1\r\n",
+        None,
+    ),
+    "a size line itself": (CHUNKED + b"1;" + b"a" * 61 + b"\r\n", None),
+    "the last chunk's size line": (
+        CHUNKED + b"3a\r\n" + b"a" * 58 + b"\r\n0\r\n",
+        None,
+    ),
+    "a trailer line": (
+        CHUNKED + b"1\r\na\r\n0\r\nX-A: " + b"b" * 49 + b"\r\n",
+        None,
+    ),
+    "the empty line that ends the trailer section": (
+        CHUNKED + b"1\r\na\r\n0\r\nX-A: " + b"b" * 47 + b"\r\n\r\n",
+        None,
+    ),
+    "a body to the end of the connection": (TO_END + b"a" * 65, None),
+}
+
+
+def answer_and_wait(response: bytes) -> Script:
+    """Answer, then wait for the client to close the connection."""
+
+    def script(sock: socket.socket) -> None:
+        read_request(sock)
+        sock.sendall(response)
+        assert sock.recv(1) == b""
+
+    return script
+
+
+@pytest.mark.spec("HTTP-48")
+@pytest.mark.parametrize(
+    ("sent", "declared"), REFUSED_AT.values(), ids=REFUSED_AT.keys()
+)
+def test_a_body_is_refused_at_the_byte_that_passes_the_limit(
+    provide: Callable[..., tuple[Pool, Provider]], sent: bytes, declared: int | None
+) -> None:
+    pool, provider = provide(answer_and_wait(sent), answer(OK))
+    # A client that asked for one more byte would wait for it to the deadline.
+    found = refuses(pool, LIMIT, deadline=now() + 30)
+    assert found == Oversized(200, LIMIT, declared)
+    assert call(pool) == Response(200, b"{}")
+    assert provider.opened == 2
+
+
+@st.composite
+def _chunked_bodies(draw: st.DrawFn) -> tuple[bytes, bytes]:
+    """A chunked body as sent, and its data."""
+    sent, data = b"", b""
+    for size in draw(st.lists(st.integers(1, 40), max_size=6)):
+        extension = (
+            b";" + b"x" * draw(st.integers(1, 20)) if draw(st.booleans()) else b""
+        )
+        sent += b"%x" % size + extension + b"\r\n" + b"d" * size + b"\r\n"
+        data += b"d" * size
+    sent += b"0\r\n"
+    for size in draw(st.lists(st.integers(0, 20), max_size=3)):
+        sent += b"X-T: " + b"t" * size + b"\r\n"
+    return sent + b"\r\n", data
+
+
+@pytest.mark.spec("HTTP-48")
+@given(_chunked_bodies(), st.integers(-12, 12))
+def test_a_chunked_body_is_refused_exactly_when_all_its_bytes_pass_the_limit(
+    body: tuple[bytes, bytes], past: int
+) -> None:
+    sent, data = body
+    limit = max(len(sent) + past, 1)
+    provider = Provider([answer(CHUNKED + sent)])
+    pool = Pool(Origin.parse("http://inventory.test"), opener=provider.open)
+    try:
+        if len(sent) <= limit:
+            assert call(pool, limit=limit) == Response(200, data)
+        else:
+            assert refuses(pool, limit) == Oversized(200, limit, None)
+    finally:
+        pool.close()
+        provider.finish()
+
+
+def answer_and_reset(response: bytes) -> Script:
+    """Answer, then reset the connection: a Unix socket closed with bytes it
+    has not read gives its peer what was sent, then ``ECONNRESET``.
+    """
+
+    def script(sock: socket.socket) -> None:
+        sock.recv(1)
+        sock.sendall(response)
+
+    return script
+
+
+# A chunked body refused at a chunk's size line, and one refused at a trailer
+# line.
+_AT_A_CHUNK = CHUNKED + b"40\r\n"
+_AT_A_TRAILER = CHUNKED + b"1\r\na\r\n0\r\nX-A: " + b"b" * 49 + b"\r\n"
+_DATA = b"a" * 64
+# Each fault of ADR 0039 Decision 3's list past the byte where the client
+# refuses the body, by framing. The TLS ends without close_notify are in
+# tests/test_http_tls.py.
+FAULTS = {
+    "a declared length, then a close": (answer, LENGTH % 65 + _DATA),
+    "a declared length, then a reset": (answer_and_reset, LENGTH % 65 + _DATA),
+    "a chunk, then a close": (answer, _AT_A_CHUNK),
+    "a chunk, then a close in its data": (answer, _AT_A_CHUNK + b"a"),
+    "a chunk, then a close in the trailer section": (
+        answer,
+        _AT_A_CHUNK + _DATA + b"\r\n0\r\nX-A: b\r\n",
+    ),
+    "a chunk, then a reset": (answer_and_reset, _AT_A_CHUNK),
+    "a chunk, then a size line not admitted": (
+        answer,
+        _AT_A_CHUNK + _DATA + b"\r\n0x1\r\n",
+    ),
+    "a chunk, then no CRLF after its data": (
+        answer,
+        _AT_A_CHUNK + _DATA + b"x\r\n0\r\n\r\n",
+    ),
+    "a chunk, then a trailer line not admitted": (
+        answer,
+        _AT_A_CHUNK + _DATA + b"\r\n0\r\nX-A : b\r\n\r\n",
+    ),
+    "a chunk, then 101 trailer fields": (
+        answer,
+        _AT_A_CHUNK + _DATA + b"\r\n0\r\n" + b"X-A: b\r\n" * 101 + b"\r\n",
+    ),
+    "a trailer line, then a close": (answer, _AT_A_TRAILER),
+    "a trailer line, then a reset": (answer_and_reset, _AT_A_TRAILER),
+    "a trailer line, then one not admitted": (
+        answer,
+        _AT_A_TRAILER + b"X-A : b\r\n\r\n",
+    ),
+    "a trailer line, then 100 more": (
+        answer,
+        _AT_A_TRAILER + b"X-A: b\r\n" * 100 + b"\r\n",
+    ),
+    "to the end of the connection, then a reset": (
+        answer_and_reset,
+        TO_END + b"a" * 65,
+    ),
+}
+
+
+@pytest.mark.spec("HTTP-48")
+@pytest.mark.parametrize(("send", "response"), FAULTS.values(), ids=FAULTS.keys())
+def test_a_fault_past_the_refusal_is_not_seen(
+    provide: Callable[..., tuple[Pool, Provider]],
+    send: Callable[[bytes], Script],
+    response: bytes,
+) -> None:
+    pool, _ = provide(send(response))
+    declared = 65 if b"Content-Length" in response else None
+    assert refuses(pool, LIMIT) == Oversized(200, LIMIT, declared)
+    # With no limit the client reads on and meets it.
+    pool, _ = provide(send(response))
+    assert fails(pool, limit=None).message.endswith("did not answer in HTTP/1.1")
+
+
+# Each response the client finds outside the table before its body is above
+# the limit; the last four pass the limit with the very line that is refused.
+OUTSIDE_FIRST = {
+    "a declared length cut short": (answer, LENGTH % 64 + b"a" * 63),
+    "a declared length reset": (answer_and_reset, LENGTH % 64 + b"a" * 63),
+    "a chunk cut short": (answer, CHUNKED + b"5\r\n{}"),
+    "a chunk reset": (answer_and_reset, CHUNKED + b"5\r\n{}"),
+    "a trailer section cut short": (answer, CHUNKED + b"1\r\na\r\n0\r\nX-A: b\r\n"),
+    "a body to the end reset": (answer_and_reset, TO_END + b"a" * 64),
+    "a size line not admitted": (answer, CHUNKED + b"1\r\na\r\n0x1\r\n" + b"a" * 99),
+    "a chunk with no CRLF after its data": (answer, CHUNKED + b"1\r\nab\r\n"),
+    "a trailer line not admitted": (answer, CHUNKED + b"0\r\nX-A : b\r\n\r\n"),
+    "a long size line not admitted": (answer, CHUNKED + b"1;" + b"@" * 99 + b"\r\n"),
+    "a size line over the line limit": (
+        answer,
+        CHUNKED + b"1;" + b"a" * 65534 + b"\r\na\r\n0\r\n\r\n",
+    ),
+    "a long trailer line not admitted": (
+        answer,
+        CHUNKED + b"0\r\nX-A : " + b"b" * 99 + b"\r\n\r\n",
+    ),
+    "a long line in place of a chunk's CRLF": (
+        answer,
+        CHUNKED + b"1\r\na" + b"b" * 99 + b"\r\n0\r\n\r\n",
+    ),
+}
+
+
+@pytest.mark.spec("HTTP-6", "HTTP-48")
+@pytest.mark.parametrize(
+    ("send", "response"), OUTSIDE_FIRST.values(), ids=OUTSIDE_FIRST.keys()
+)
+def test_a_fault_read_before_the_limit_is_passed_is_outside_the_table(
+    provide: Callable[..., tuple[Pool, Provider]],
+    send: Callable[[bytes], Script],
+    response: bytes,
+) -> None:
+    pool, _ = provide(send(response))
+    error = fails(pool, limit=LIMIT)
+    assert (error.kind, error.message, error.phase) == (
+        "unavailable",
+        "the provider at http://inventory.test did not answer in HTTP/1.1",
+        "reading",
+    )
+
+
+@pytest.mark.spec("HTTP-6", "HTTP-48")
+@pytest.mark.parametrize(
+    "framing",
+    [
+        b"Content-Length: 2\r\nContent-Length: 65\r\n",
+        b"Content-Length: 65\r\nTransfer-Encoding: chunked\r\n",
+        b"Content-Length: 0000000000000000065\r\n",
+    ],
+    ids=["two lengths", "a length and a coding", "a length of 19 digits"],
+)
+def test_a_header_section_outside_the_table_is_never_judged_by_its_length(
+    provide: Callable[..., tuple[Pool, Provider]], framing: bytes
+) -> None:
+    pool, _ = provide(answer(b"HTTP/1.1 200 OK\r\n" + framing + b"\r\n{}"))
+    error = fails(pool, limit=LIMIT)
+    assert error.message.endswith("did not answer in HTTP/1.1")
+
+
+@pytest.mark.parametrize("status", [b"204 No Content", b"304 Not Modified"])
+def test_a_204_or_304_that_declares_a_length_above_the_limit_has_no_body(
+    provide: Callable[..., tuple[Pool, Provider]], status: bytes
+) -> None:
+    head = b"HTTP/1.1 " + status + b"\r\nContent-Length: 65\r\n\r\n"
+    pool, provider = provide(answer(head), answer(OK))
+    assert call(pool, limit=LIMIT) == Response(int(status[:3]), b"")
+    assert call(pool, limit=LIMIT) == Response(200, b"{}")
+    assert provider.opened == 2
+
+
+class Counted(socket.socket):
+    """The client's end of a connection, which counts the bytes it takes."""
+
+    taken = 0
+
+    def recv_into(self, *args: Any, **kwargs: Any) -> int:  # noqa: ANN401
+        received = super().recv_into(*args, **kwargs)
+        self.taken += received
+        return received
+
+
+def flood(head: bytes, unit: bytes) -> Script:
+    """Answer with ``head``, then ``unit`` until the client closes."""
+
+    def script(sock: socket.socket) -> None:
+        read_request(sock)
+        sock.sendall(head)
+        while True:
+            sock.sendall(unit)
+
+    return script
+
+
+# Bodies that do not end, by framing; the lines are as long as the table
+# admits, so the client holds the most it ever does past the limit.
+FLOODS = {
+    "a declared length": (LENGTH % 10**10, b"a" * 65536),
+    "chunks": (CHUNKED, b"ffff\r\n" + b"a" * 65535 + b"\r\n"),
+    "one-byte chunks": (CHUNKED, b"1\r\na\r\n" * 9999),
+    "long size lines": (CHUNKED, b"1;" + b"a" * 65532 + b"\r\na\r\n"),
+    "long trailer lines": (CHUNKED + b"0\r\n", b"X-A: " + b"a" * 65529 + b"\r\n"),
+    "to the end of the connection": (TO_END, b"a" * 65536),
+}
+
+
+@pytest.mark.spec("HTTP-48")
+@pytest.mark.parametrize(("head", "unit"), FLOODS.values(), ids=FLOODS.keys())
+def test_the_client_takes_at_most_the_limit_and_128_kib_and_closes(
+    provide: Callable[..., tuple[Pool, Provider]], head: bytes, unit: bytes
+) -> None:
+    pool, provider = provide(flood(head, unit), answer(OK))
+    opened: list[Counted] = []
+
+    def opener(until: float) -> socket.socket:
+        opened.append(Counted(fileno=provider.open(until).detach()))
+        return opened[-1]
+
+    pool._opener = opener
+    limit = 200_000
+    assert refuses(pool, limit).status == 200
+    after_the_head = opened[0].taken - (head.index(b"\r\n\r\n") + 4)
+    assert after_the_head <= limit + SLACK
+    assert opened[0].fileno() == -1
+    assert call(pool) == Response(200, b"{}")
+    assert provider.opened == 2
+
+
+@pytest.mark.spec("TRN-64")
+@pytest.mark.parametrize(
+    "sent",
+    [LENGTH % 64 + b"a" * 63, CHUNKED + b"5\r\n{}", TO_END + b"a" * 64],
+    ids=["a declared length", "a chunk", "to the end of the connection"],
+)
+def test_a_deadline_before_the_limit_is_passed_is_a_timeout(
+    provide: Callable[..., tuple[Pool, Provider]], sent: bytes
+) -> None:
+    pool, _ = provide(answer_and_wait(sent))
+    error = fails(pool, deadline=now() + 0.2, limit=LIMIT)
+    assert (error.kind, error.message, error.phase) == ("timeout", _LATE, "reading")
+
+
+def test_the_limit_is_4_mib_unless_another_or_none_is_given(
+    provide: Callable[..., tuple[Pool, Provider]],
+) -> None:
+    assert _http.BODY_LIMIT == 4194304
+    body = b"a" * 4194305
+    pool, _ = provide(answer(LENGTH % len(body) + body))
+    assert call(pool, limit=None) == Response(200, body)
+    pool, _ = provide(answer_and_wait(LENGTH % len(body)))
+    assert exchange(pool, TARGET, lambda: FIELDS, BODY, now() + 30) == Oversized(
+        200, 4194304, 4194305
+    )
 
 
 # Persistence

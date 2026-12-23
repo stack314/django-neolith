@@ -112,6 +112,22 @@ NEOLITH = {
 
 **`ALLOWED_HOSTS` on the provider.** A call's `Host` is the url's host and port, as written. The provider's host answers a `Host` outside its `ALLOWED_HOSTS` with Django's 400, which the caller reports as `unavailable`, so the provider lists the name its callers use.
 
+**`NEOLITH["REMOTE_REPLY_MAX_SIZE"]`** is the most bytes of a remote provider's response body this host reads: 4194304 (4 MiB) when the key is absent, `None` for no limit, or an `int` from 1 to 999999999999999999 ([ADR 0039](adr/0039-the-http-client-bounds-a-response-body-and-its-name-resolutions.md)). It bounds an error body as well as a reply. A deployer whose contract returns more over HTTP sets it to a larger number:
+
+```python
+NEOLITH = {
+    "REMOTE_PROVIDERS": {...},
+    "REMOTE_REPLY_MAX_SIZE": 16 * 1024 * 1024,
+}
+```
+
+It is one number for the host, whichever provider answers, and it holds for calls over HTTP only: an in-process reply has no limit. What counts is every byte after the response's header section, so a chunked body is refused a little below the limit, by the size of its framing. A response that declares a longer body is refused before the body is read, and any other once it passes the limit; the connection is then closed. The limit bounds the bytes received, not the memory: reading a body takes up to about three times its size.
+
+- A success response above the limit fails the call with `internal`, and never moves it to another provider. The caller's message is the fixed text with the trace identifier. One `ERROR` on the `neolith` logger names that identifier, and its traceback ends with the cause: `the provider at https://inventory.internal.example answered 200 with a body above this host's limit of 4194304 bytes (NEOLITH["REMOTE_REPLY_MAX_SIZE"]; a declared length of 73400320)`, or `no declared length`.
+- Any other response above it fails the call with `unavailable`, whatever kind its body holds, since the body is not read. The message is that text without the parentheses, and a `WARNING` has all of it.
+
+The key may change under `override_settings`, as `REQUEST_DEADLINE` may, and a call made inside the override is held to the new limit.
+
 **Boot never contacts a provider.** A host serves while a remote provider is down, or its url names the wrong host; that shows at the first call, as `unavailable`. A caller whose contract package is newer than its provider's, within one major version, gets `unavailable` for an action the provider does not have yet, since the provider answers that path with 404.
 
 **Calls with no deadline.** A call waits for its provider until its deadline. With no deadline, a call to a provider that is alive but never answers waits indefinitely: TCP keepalive finds only a host or a path that has gone. Commands and background roots have no deadline unless given a timeout, so background work that calls a remote provider opens its root with `command_scope(app, timeout=...)`, and a deployer keeps a request deadline set (`NEOLITH["REQUEST_DEADLINE"]`). An unreachable provider fails within 10 seconds with `unavailable`, also on a call with no deadline. A call's token lives 60 seconds from just before its request is written, and the provider accepts it until 60 seconds after it expires, on its own clock, so a request that waits more than about 2 minutes before the provider authenticates it, queued behind a proxy or with its body still arriving, fails with `unauthenticated` ([ADR 0033](adr/0033-eight-points-of-the-http-transport-settled-for-0-1.md) Decision 2); a deadline under 2 minutes ends such a call first, with `timeout`.
@@ -163,7 +179,7 @@ The policy and the length of the list state one fact twice. A list of urls reads
 
 | The attempt ended with | Moves to the next entry? |
 |---|---|
-| `unavailable`: the name did not resolve; the connection was refused or reset; the TLS handshake failed or the certificate did not verify; no connection within the attempt's share of the time (below); a reset or close after the request left; a response outside the admitted HTTP forms; a status other than success without a neolith error body, such as a proxy's `502` or `503`, or a `404` from a provider on an older contract version; a neolith error body of kind `unavailable` | Only for an idempotent action |
+| `unavailable`: the name did not resolve; the connection was refused or reset; the TLS handshake failed or the certificate did not verify; no connection within the attempt's share of the time (below); a reset or close after the request left; a response outside the admitted HTTP forms; a status other than success without a neolith error body, such as a proxy's `502` or `503`, or a `404` from a provider on an older contract version; a status other than success with a body above this host's `REMOTE_REPLY_MAX_SIZE`; a neolith error body of kind `unavailable` | Only for an idempotent action |
 | `timeout` | Never: the outcome is unknown, and the deadline has passed |
 | `unauthenticated`, `permission_denied`, `invalid_argument`, `not_found`, `conflict`, `internal`, or a kind the action declares | Never: the provider answered, or its answer could not be read after it may have run |
 | A refusal before sending, such as a call with no calling app or from an app with no signing key | Never: every provider would refuse it alike |
