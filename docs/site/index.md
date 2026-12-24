@@ -17,7 +17,7 @@ Neolith lets a Django app run inside a shared process or as its own service with
 - **The HTTP transport** (spec 03). A connector sends a contract's calls to a provider that another host serves, with a token signed by the calling app's key. The host serves its own contract endpoints and an OpenAPI 3.1.2 document at `/.well-known/neolith/openapi.json`.
 - **`local-first` routing** (spec 02). A contract version with two or more providers tries them in order, and an idempotent call moves to the next on `unavailable`, within its one deadline.
 - **The conformance suite** (spec 06). Each contract case runs over the in-process and the HTTP transports, and both must give one outcome.
-- **One app alone** (spec 05). `neolith run <app>` boots apps from their declarations and serves them, and `neolith migrate <app>` applies each app's migrations to its own database.
+- **One app alone** (spec 05). `neolith run <app>` boots apps from their declarations and serves them, `neolith migrate <app>` applies each app's migrations to its own database, and `neolith manage <app>` runs Django's commands and the apps' own in the same host.
 - **The boundary check** (ADR 0030). `neolith check`, or `manage.py checkapps`, reports before deployment what the hosted apps do across an app boundary, such as a relation to another app's model.
 
 The [changelog](project/changelog.md) lists every change, and the [roadmap](project/roadmap.md) gives the content of 0.2.0, a proposed order for what follows it and, as history, the steps to 0.1.

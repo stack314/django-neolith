@@ -189,6 +189,13 @@ def notes(site: Site) -> Path:
         ([DESK, "--settings", "deployer", "--"], _SEPARATOR),
         ([DESK, "--", "check"], "the following arguments are required: --settings"),
         (
+            [
+                *[DESK, "--settings", "deployer", "--settings", "deployer"],
+                *["--", "check"],
+            ],
+            "--settings is given twice",
+        ),
+        (
             [DESK, "--settings", "deployer", "--", "runserver"],
             "runserver is not passed on; neolith run is the development server",
         ),
@@ -229,6 +236,7 @@ def notes(site: Site) -> Path:
         "a command and an option with no separator",
         "no command",
         "no settings",
+        "settings twice",
         "runserver",
         "runserver and an option",
         "testserver",
@@ -369,12 +377,13 @@ def test_a_command_error_from_an_app_that_loads_is_a_refusal(site: Site) -> None
 
 def test_a_command_nobody_has_is_django_s_to_refuse(site: Site) -> None:
     """A closed host installs no ``auth``, so it has no such command. The hint
-    names a line that can be typed."""
-    ran = manage(site, "createsuperuser")
+    names a line that can be typed, with every app of the host."""
+    ran = manage(site, "createsuperuser", apps=tools(site))
     assert (ran.returncode, ran.stdout) == (1, "")
     assert ran.stderr == (
         "Unknown command: 'createsuperuser'\n"
-        f"Type 'neolith manage {DESK} --settings deployer -- help' for usage.\n"
+        f"Type 'neolith manage {DESK} {TOOLS} --settings deployer -- help' for "
+        "usage.\n"
     )
 
 

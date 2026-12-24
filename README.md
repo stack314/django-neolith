@@ -190,7 +190,7 @@ $ neolith manage inventory shop --settings deploy -- makemigrations inventory
 $ neolith manage inventory shop --settings deploy -- shell
 ```
 
-`migrate`, `runserver`, `testserver` and `checkapps` are not passed on, since `neolith migrate`, `neolith run` and `neolith check` do their work. The host has no `default` database, so give `--database <label>`, with the app's label, to a command that takes it: `dbshell`, `dumpdata`, `flush`, `inspectdb`, `loaddata`, `showmigrations`, `sqlflush`, `sqlmigrate` and `sqlsequencereset`. The [host notes](https://github.com/stack314/django-neolith/blob/main/docs/django-host.md#djangos-commands) name the forms it does not help, and say why an abbreviated `--settings` after the `--` is not refused.
+`migrate`, `runserver`, `testserver` and `checkapps` are not passed on; use `neolith migrate`, `neolith run` and `neolith check` instead. The host has no `default` database, so give `--database <label>`, with the app's label, to a command that takes it: `dbshell`, `dumpdata`, `flush`, `inspectdb`, `loaddata`, `showmigrations`, `sqlflush`, `sqlmigrate` and `sqlsequencereset`. The [host notes](https://github.com/stack314/django-neolith/blob/main/docs/django-host.md#djangos-commands) name the forms it does not help, and say why an abbreviated `--settings` after the `--` is not refused.
 
 Before a deployment, run both checks, neolith's of the app boundaries and Django's of the settings:
 

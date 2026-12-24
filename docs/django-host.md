@@ -268,7 +268,7 @@ neolith manage <app> --settings <module> -- makemigrations <label>
 neolith manage <app> --settings <module> -- shell
 ```
 
-- The `--` is required. Before it an app is named by its import path; after it, by its label.
+- The `--` is required. Before it an app is named by its import path; after it, by its label, except that `test` takes an import path, such as `<pkg>.<app>`.
 - The command is any command of Django or of a hosted app, apart from the four below. Its output and exit status are its own, and `neolith` prints a refusal of the host as it does for `neolith migrate`.
 - The host is set up and not booted, so a command runs before the migrate step too.
 - A closed host installs no `auth`, so `createsuperuser` and `changepassword` do not exist in it.
@@ -291,7 +291,7 @@ neolith manage <app> --settings <module> -- shell
 neolith manage <app> [<app> ...] --settings <module> -- showmigrations --database <label>
 ```
 
-Without it, most of them end in Django's error for a blank `default`, "settings.DATABASES is improperly configured", and `neolith` adds a line that names the option. Two end without an error and look right: `dumpdata <label>` writes `[]`, and `sqlsequencereset <label>` prints "No sequences found."
+Without it, most of them end in Django's error for a blank `default`, "settings.DATABASES is improperly configured", and `neolith` adds a line that names the option. Two end without an error and look right: `dumpdata`, with a label or without, writes `[]`, and `sqlsequencereset <label>` prints "No sequences found."
 
 **Where naming one does not help:**
 
@@ -299,7 +299,13 @@ Without it, most of them end in Django's error for a blank `default`, "settings.
 - `createcachetable <table>` takes `--database <label>`, exits with 0 and creates no table: a cache table is not one of the app's own.
 - `squashmigrations <label> <migration>` on Django 5.2 reads `default` and takes no `--database`. Later releases read no database, and it works.
 
-**`test`** needs each `TestCase` to name the databases it uses, as in `databases = {"<label>"}`: Django's own default is `default`, which this host does not have, so a class that names none fails. It runs in one process. With `--parallel` it also runs where worker processes are forked; where they are started another way, as by default on macOS and Windows, and on Python 3.14 and later, they have no settings. On Django 6.1 the run then fails; on Django 5.2 it does not end and has to be stopped. A suite that runs in parallel there, or under pytest-django, uses a settings module.
+**`test`** runs in one process. A class or a run may need more:
+
+- Each `TestCase` and `TransactionTestCase` names the databases it uses, as in `databases = {"<label>"}`. Django's own default is `default`, which this host does not have, so a class that names none fails, even one that touches no database.
+- Tests that use `self.client` or a `LiveServerTestCase` need `neolith.testing.boot()`, called once in the run and before the first of them, such as in the `__init__.py` of the app's `tests` package. Without it the host reads each database's schema as it boots, and refuses one that is held in memory, as SQLite's test database is, or that the run did not make.
+- With `--parallel`, a run of more than one test class also works where worker processes are forked. Workers started another way have no settings: `spawn` is the default on macOS and Windows, and `forkserver` on other systems from Python 3.14. On Django 6.1 the run then fails under both. On Django 5.2 it does not end under `spawn` and has to be stopped; `forkserver` is not supported by that release, so `--parallel` alone runs in one process, and `--parallel <n>` with more than one process fails or does not end.
+
+A suite that runs in parallel under `spawn`, or under `forkserver` on Django 6.1, or that runs under pytest-django, uses a settings module.
 
 **Before deployment**, run two checks. The first is neolith's boundary check, described next; the second is Django's own, with the settings that matter in production and neolith's warnings, such as `neolith.W006`:
 
