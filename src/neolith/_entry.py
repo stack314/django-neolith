@@ -4,11 +4,13 @@ shares, and the application of a server process (ADR 0041 Decisions 1 and 2).
 A host is named by two things: the import paths of its apps, and the
 deployer's module, which holds the deployer's names, ``NEOLITH`` among them,
 and neither calls ``build_settings`` nor reads a setting. ``neolith run``,
-``neolith migrate`` and ``neolith check`` take both from their arguments;
-``neolith.wsgi`` and ``neolith.asgi`` take them from ``NEOLITH_APPS`` and
-``NEOLITH_SETTINGS``. ``set_up`` builds the same host for each: it imports
-the module, runs the builder for a closed host, configures Django's settings
-and loads the apps.
+``neolith migrate``, ``neolith check`` and ``neolith manage`` take both from
+their arguments; ``neolith.wsgi`` and ``neolith.asgi`` take them from
+``NEOLITH_APPS`` and ``NEOLITH_SETTINGS``. ``set_up`` builds the same host for
+each: it imports the module, runs the builder for a closed host, configures
+Django's settings and loads the apps. ``neolith manage`` calls ``configure``,
+which stops before the apps, because the dispatcher it hands its command to
+loads them itself.
 
 ``application`` is what the two server modules bind. In order, it raises a
 failure kept from an earlier import; it refuses an import from a module of a
@@ -40,7 +42,7 @@ from django.core.exceptions import ImproperlyConfigured
 
 from neolith import _configure, _naming, host
 
-__all__ = ["application", "set_up"]
+__all__ = ["application", "configure", "set_up"]
 
 _DJANGO: Final = "DJANGO_SETTINGS_MODULE"
 _UNSET: Final = "neolith._unset"
@@ -150,14 +152,9 @@ def _refuse_configured(named: tuple[str, str]) -> None:
         )
 
 
-def set_up(
-    name: str, apps: Sequence[str], *, serving: bool, checking: bool = False
-) -> None:
+def configure(name: str, apps: Sequence[str]) -> None:
     """Import the deployer's module ``name``, build the settings of a closed
-    host of ``apps``, configure Django and load its apps. When ``checking``,
-    an error other than a refusal while the apps load, such as the check's
-    refusal of a database connection, is a refusal that names it as the
-    cause.
+    host of ``apps`` and configure Django with them.
     """
     # Until settings exist, a read of a setting imports this module, which
     # raises: Django's own advice, to set DJANGO_SETTINGS_MODULE, does not
@@ -168,6 +165,17 @@ def set_up(
     finally:
         os.environ.pop(_DJANGO, None)
     settings.configure(**built)
+
+
+def set_up(
+    name: str, apps: Sequence[str], *, serving: bool, checking: bool = False
+) -> None:
+    """Configure Django for a closed host, as ``configure`` does, and load its
+    apps. When ``checking``, an error other than a refusal while the apps
+    load, such as the check's refusal of a database connection, is a refusal
+    that names it as the cause.
+    """
+    configure(name, apps)
     if not checking:
         django.setup(set_prefix=not serving)
         return
