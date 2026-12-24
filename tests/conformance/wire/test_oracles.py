@@ -416,4 +416,6 @@ def test_a_scripted_provider_never_reached_fails_the_case(
         pytest.raises(AssertionError, match="the scripted provider failed"),
         scripted(response(200)),
     ):
-        pass
+        # Only the provider's wait for a connection is short: how soon its
+        # thread starts is up to the machine, and the end waits for it.
+        monkeypatch.undo()

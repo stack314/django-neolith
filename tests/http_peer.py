@@ -10,6 +10,7 @@ from collections.abc import Callable, Sequence
 
 import pytest
 
+from neolith import _context, _http
 from neolith._http import (
     BODY_LIMIT,
     ClientError,
@@ -68,6 +69,74 @@ def answer(*responses: bytes) -> Script:
             sock.sendall(response)
 
     return script
+
+
+class Clock:
+    """This host's clock, held still by the test.
+
+    It starts at a whole number of seconds: from the host's own reading, a
+    second added and then taken away can come back a rounding step over one
+    (255.6317825229074 + 1.0 - 255.6317825229074), and a test of a boundary
+    in time would pass or fail with the host's uptime.
+    """
+
+    def __init__(self) -> None:
+        self.at = 1000.0
+
+    def __call__(self) -> float:
+        return self.at
+
+
+class HeldResolver:
+    """A resolver that answers only once released, and the clock that shows how
+    long the client waited for it.
+
+    A wait for the resolver takes no real time. It ends once the resolver has
+    been asked, and the clock moves by as long as it was to last. So a test
+    reads the wait exactly, and a machine that is slow to start the resolver's
+    thread does not use the time up (T3).
+    """
+
+    def __init__(self, patch: pytest.MonkeyPatch) -> None:
+        self.asked: list[str] = []
+        self.clock = Clock()
+        self._entered = threading.Semaphore(0)
+        self._released = threading.Event()
+        real = _http._Lookup
+
+        def lookup() -> _http._Lookup:
+            made = real()
+            made.done = _Waited(self)
+            return made
+
+        patch.setattr(_context, "now", self.clock)
+        patch.setattr(_http, "_now", self.clock)
+        patch.setattr(_http, "_getaddrinfo", self._resolve)
+        patch.setattr(_http, "_Lookup", lookup)
+
+    def _resolve(self, host: str, *args: object) -> list[object]:
+        self.asked.append(host)
+        self._entered.release()
+        self._released.wait(10)
+        raise socket.gaierror("released")
+
+    def wait(self, timeout: float) -> None:
+        assert self._entered.acquire(timeout=10), "the resolver was not asked"
+        self.clock.at += timeout
+
+    def release(self) -> None:
+        self._released.set()
+
+
+class _Waited(threading.Event):
+    def __init__(self, resolver: HeldResolver) -> None:
+        super().__init__()
+        self._resolver = resolver
+
+    def wait(self, timeout: float | None = None) -> bool:
+        assert timeout is not None, "a wait for a name has a bound"
+        self._resolver.wait(timeout)
+        return False
 
 
 class Provider:

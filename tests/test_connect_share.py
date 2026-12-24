@@ -6,15 +6,14 @@ by which a connection must be ready. The client ends the connect phase at the
 earliest of that time, the connect cap and the deadline: with ``unavailable``
 naming the bound, unless the deadline ended it. A provider is played on the
 far end of a socket pair (``tests.http_peer``), and name resolution by a
-stand-in that answers only when the test ends (ADR 0028 Decision 9); nothing
-reaches the network.
+stand-in that answers only when the test ends, on a clock of its own (ADR 0028
+Decision 9); nothing reaches the network.
 """
 
 import logging
 import re
 import secrets
 import socket
-import threading
 from collections.abc import Iterator, Sequence
 from typing import Any, Protocol
 
@@ -40,6 +39,8 @@ from tests.http_peer import (
     FIELDS,
     OK,
     TARGET,
+    Clock,
+    HeldResolver,
     Provider,
     Script,
     answer,
@@ -71,16 +72,6 @@ _CALLERS = _caller.Callers(
 )
 
 
-class Clock:
-    """This host's clock, held still by the test."""
-
-    def __init__(self) -> None:
-        self.at = 1_000_000.0
-
-    def __call__(self) -> float:
-        return self.at
-
-
 class Timed(Provider):
     """A provider that also records the time each connection was due by."""
 
@@ -94,19 +85,11 @@ class Timed(Provider):
 
 
 @pytest.fixture
-def held_resolver(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
+def held_resolver(monkeypatch: pytest.MonkeyPatch) -> Iterator[HeldResolver]:
     """A resolver that answers only when the test ends."""
-    release = threading.Event()
-    asked: list[str] = []
-
-    def resolve(host: str, *args: object) -> list[object]:
-        asked.append(host)
-        release.wait(10)
-        raise socket.gaierror("released")
-
-    monkeypatch.setattr(_http, "_getaddrinfo", resolve)
-    yield asked
-    release.set()
+    resolver = HeldResolver(monkeypatch)
+    yield resolver
+    resolver.release()
 
 
 def fails(pool: Pool, deadline: float | None, connect_by: float | None) -> ClientError:
@@ -119,7 +102,9 @@ def fails(pool: Pool, deadline: float | None, connect_by: float | None) -> Clien
 
 
 @pytest.mark.spec("TRN-73")
-def test_connect_by_ends_the_phase_with_unavailable(held_resolver: list[str]) -> None:
+def test_connect_by_ends_the_phase_with_unavailable(
+    held_resolver: HeldResolver,
+) -> None:
     pool = Pool(Origin.parse("http://a.test"))
     started = _context.now()
     error = fails(pool, started + 5, started + 0.2)
@@ -128,24 +113,25 @@ def test_connect_by_ends_the_phase_with_unavailable(held_resolver: list[str]) ->
         "the provider at http://a.test could not be reached: no connection "
         "within 0.2 seconds"
     )
-    assert _context.now() - started < 1
-    assert held_resolver == ["a.test"]
+    assert held_resolver.clock.at == started + 0.2
+    assert held_resolver.asked == ["a.test"]
 
 
 @pytest.mark.spec("TRN-73", "TRN-64")
 @pytest.mark.parametrize("by", [0.2, 0.5], ids=["equal", "after"])
 def test_the_deadline_at_or_before_connect_by_ends_the_phase_with_timeout(
-    held_resolver: list[str], by: float
+    held_resolver: HeldResolver, by: float
 ) -> None:
     pool = Pool(Origin.parse("http://a.test"))
     started = _context.now()
     error = fails(pool, started + 0.2, started + by)
     assert (error.kind, error.message) == ("timeout", _NOT_SENT)
+    assert held_resolver.clock.at == started + 0.2
 
 
 @pytest.mark.spec("TRN-73")
 def test_the_cap_before_connect_by_ends_the_phase_with_its_own_bound(
-    held_resolver: list[str], monkeypatch: pytest.MonkeyPatch
+    held_resolver: HeldResolver, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(_http, "CONNECT_CAP", 0.2)
     pool = Pool(Origin.parse("http://a.test"))
@@ -180,8 +166,8 @@ def test_the_replacement_connection_is_held_to_the_same_time() -> None:
 
     def first(sock: socket.socket) -> None:
         read_request(sock)
+        ends.append(sock)  # before the answer, which lets the test go on
         sock.sendall(OK)
-        ends.append(sock)
         provider.release.wait(10)
 
     provider = Timed([first, answer(OK)])
@@ -308,7 +294,7 @@ def test_a_moved_call_over_http_keeps_its_context_and_gets_its_share(
 
 @pytest.mark.spec("TRN-73", "TRN-74", "TRN-64")
 def test_a_held_resolver_costs_the_share_then_the_deadline(
-    held_resolver: list[str], monkeypatch: pytest.MonkeyPatch
+    held_resolver: HeldResolver, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The first provider's name never resolves: its attempt ends at its
     share with ``unavailable``, and the call moves; the last entry has no
@@ -327,19 +313,19 @@ def test_a_held_resolver_costs_the_share_then_the_deadline(
     finally:
         for pool in pools:
             pool.close()
-    took = _context.now() - started
     assert (raised.value.kind, raised.value.message) == ("timeout", _LATE)
-    assert held_resolver == ["a.test", "b.test"]
-    assert 0.4 <= took < 2
+    assert held_resolver.asked == ["a.test", "b.test"]
+    assert held_resolver.clock.at == pytest.approx(started + 0.4)
 
 
 @pytest.mark.spec("TRN-73", "CON-4")
 def test_a_non_idempotent_call_gets_no_share(
-    held_resolver: list[str], monkeypatch: pytest.MonkeyPatch
+    held_resolver: HeldResolver, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(_connector, "SHARE_FLOOR", 0.1)
     pools = [Pool(Origin.parse("http://a.test")), Pool(Origin.parse("http://b.test"))]
     connector: Any = Connector(Desk, *map(_transport, pools))
+    started = _context.now()
     try:
         with (
             _context.root("shop", requires=("share.v1",)),
@@ -351,7 +337,8 @@ def test_a_non_idempotent_call_gets_no_share(
             pool.close()
     # Held to its deadline, not to a share, and never moved: not sent.
     assert (raised.value.kind, raised.value.message) == ("timeout", _NOT_SENT)
-    assert held_resolver == ["a.test"]
+    assert held_resolver.asked == ["a.test"]
+    assert held_resolver.clock.at == pytest.approx(started + 0.3)
 
 
 def test_the_http_transport_takes_connect_by_as_a_time() -> None:

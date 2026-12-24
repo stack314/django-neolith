@@ -26,7 +26,8 @@ idempotent); the contract of ``routing_stays_on_declared_kind`` also
 declares the kind ``gone`` on ``get``. The suite's clock, patched at
 ``_context.now`` and ``_http._now``, reads the machine's clock, apart from
 the cases that freeze it: it then starts at a whole number of seconds and
-moves only when U moves it, from inside, before it answers (``Clock``).
+moves only when U moves it, from inside, before it answers, or runs on once
+S has the request (``Clock``).
 """
 
 import contextlib
@@ -178,20 +179,31 @@ class Clock:
     deadline's last millisecond cannot shrink the client's wait for U's
     answer to half a millisecond of real time, which a slow thread would
     lose to a ``timeout``.
+
+    For S the frozen clock runs on, both readings of it, from when S has
+    read its request: a busy machine cannot use the call's half second up
+    before the request is there.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._start: float | None = None
         self._at: float | None = None
+        self._since: float | None = None
+
+    def _gone(self) -> float:
+        """The time since the frozen clock ran on; the lock is held."""
+        return 0.0 if self._since is None else time.monotonic() - self._since
 
     def __call__(self) -> float:
         with self._lock:
-            return time.monotonic() if self._at is None else self._at
+            return time.monotonic() if self._at is None else self._at + self._gone()
 
     def waits(self) -> float:
         with self._lock:
-            return time.monotonic() if self._start is None else self._start
+            if self._start is None:
+                return time.monotonic()
+            return self._start + self._gone()
 
     @contextlib.contextmanager
     def frozen(self) -> Iterator[None]:
@@ -205,12 +217,17 @@ class Clock:
             yield
         finally:
             with self._lock:
-                self._start = self._at = None
+                self._start = self._at = self._since = None
 
     def move(self, seconds: float) -> None:
         with self._lock:
             assert self._at is not None, "the clock moves only while frozen"
             self._at += seconds
+
+    def run(self) -> None:
+        with self._lock:
+            assert self._at is not None, "the clock runs on only while frozen"
+            self._since = time.monotonic()
 
 
 @dataclass
@@ -229,6 +246,8 @@ def _bind(case: Case, positions: Positions, clock: Clock) -> Bound:
         before: Callable[[], None] | None = None
         if letter == "U" and case.move is not None:
             before = _mover(clock, case.move)
+        elif letter == "S":
+            before = clock.run
         kind = case.kind if letter == "E" else None
         detail = {"reason": GONE} if kind == "gone" else None
         providers.append(
@@ -311,7 +330,8 @@ def _run(bound: Bound, clock: Clock) -> dict[str, object]:
     import neolith
 
     case = bound.case
-    frozen = clock.frozen() if case.move is not None else contextlib.nullcontext()
+    freezes = case.move is not None or "S" in case.entries
+    frozen = clock.frozen() if freezes else contextlib.nullcontext()
     outcomes = []
     with started(*bound.providers), frozen:
         for _ in range(case.calls):

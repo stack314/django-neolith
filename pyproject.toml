@@ -20,6 +20,7 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Framework :: Django",
     "Framework :: Django :: 5.2",
+    "Framework :: Django :: 6.0",
     "Framework :: Django :: 6.1",
     "Intended Audience :: Developers",
     "Operating System :: POSIX :: Linux",
@@ -45,8 +46,8 @@ Changelog = "https://github.com/stack314/django-neolith/blob/main/CHANGELOG.md"
 [dependency-groups]
 # markdown-it-py: the spec trace parses spec/ as CommonMark (ADR 0018). Development
 # and CI only, never a runtime dependency; pinned so the parse cannot drift.
-# hypothesis, hypothesis-jsonschema and jsonschema: the contract round-trip
-# property test (spec 01, CON-16). Test only.
+# hypothesis and jsonschema: the contract round-trip property test (spec 01,
+# CON-16). Test only.
 # griffe: tests/test_api_docs.py reads the public API's docstrings with it.
 # Test only; pinned so its reading of a docstring cannot drift.
 # trustme: the HTTP client's TLS tests make a test authority at run time, so no
@@ -55,16 +56,17 @@ Changelog = "https://github.com/stack314/django-neolith/blob/main/CHANGELOG.md"
 # grimp: the boundary check's import edges are compared with grimp's on
 # Django's package (ADR 0030). Test only; pinned so its reading cannot drift,
 # and only where it ships wheels, CPython 3.11 to 3.15.
+# pytest-xdist: CI runs the suite in parallel with it, and only when asked
+# with -n (ADR 0043). Test only.
 test = [
     "pytest>=8.4",
     # The workflow lint reads the workflows with it (scripts/workflow_lint.py).
     "pyyaml==6.0.4",
     "pytest-django>=4.11",
+    "pytest-xdist>=3.9",
     "packaging>=25",
     "markdown-it-py==4.2.0",
-    # hypothesis 6.172 removed conjecture.utils.many, which hypothesis-jsonschema 0.23.2 (the newest) calls.
-    "hypothesis>=6.170,<6.172",
-    "hypothesis-jsonschema>=0.23.2",
+    "hypothesis>=6.170",
     "jsonschema>=4.26",
     # The property test checks "date" and "date-time" formats; jsonschema needs
     # this to check "date-time" and otherwise skips it silently.
@@ -73,6 +75,11 @@ test = [
     "trustme==1.2.1",
     "grimp==3.19; platform_python_implementation == 'CPython' and python_version < '3.16'",
 ]
+# psycopg: Django's PostgreSQL driver, for the CI job that runs the data-path
+# tests against a server. Test only, and in no other group, so every other job
+# and "--group dev" go without it; 3.3.6 is the first release with wheels for
+# Python 3.15.
+postgres = ["psycopg[binary]>=3.3.6,<4"]
 # sphinx, myst-parser and pydata-sphinx-theme: the documentation site, built
 # by scripts/docs.py (ADR 0024). Sphinx 9.2 needs Python 3.13, so on an older
 # interpreter the group installs none of them; the library's floor stays 3.12.
@@ -159,6 +166,7 @@ pythonpath = ["."]
 markers = [
     "spec(*ids): requirement IDs from spec/ that this test verifies",
     "conformance_case(name): the conformance case, from spec/conformance/cases/, that this test runs",
+    "data_path: reads or writes an app's database; CI runs these against PostgreSQL too (tests/databases.py)",
 ]
 # ADR 0012: deprecations are errors. Django's RemovedInDjango*Warning classes
 # subclass DeprecationWarning or PendingDeprecationWarning, so they are covered.

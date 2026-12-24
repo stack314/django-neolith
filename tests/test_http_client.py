@@ -16,8 +16,9 @@ import ssl
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Iterator, Sequence
-from types import TracebackType
+import time
+from collections.abc import Buffer, Callable, Iterator, Sequence
+from types import SimpleNamespace, TracebackType
 from typing import Any
 
 import pytest
@@ -45,6 +46,8 @@ from tests.http_peer import (
     OK,
     TARGET,
     TOKEN,
+    Clock,
+    HeldResolver,
     Provider,
     Script,
     answer,
@@ -808,10 +811,14 @@ def test_the_client_takes_at_most_the_limit_and_128_kib_and_closes(
     ids=["a declared length", "a chunk", "to the end of the connection"],
 )
 def test_a_deadline_before_the_limit_is_passed_is_a_timeout(
-    provide: Callable[..., tuple[Pool, Provider]], sent: bytes
+    provide: Callable[..., tuple[Pool, Provider]],
+    monkeypatch: pytest.MonkeyPatch,
+    sent: bytes,
 ) -> None:
+    clock = Clock()
+    monkeypatch.setattr(_http, "_now", clock)
     pool, _ = provide(answer_and_wait(sent))
-    error = fails(pool, deadline=now() + 0.2, limit=LIMIT)
+    error = fails(pool, deadline=clock.at + 0.2, limit=LIMIT)
     assert (error.kind, error.message, error.phase) == ("timeout", _LATE, "reading")
 
 
@@ -910,42 +917,37 @@ def test_bytes_past_the_response_keep_the_connection_out_of_the_pool(
     assert provider.opened == 2
 
 
-# The deadline in every phase (TRN-64)
+# The deadline in every phase (TRN-64). Its time starts when the call reaches
+# the phase under test: from the call's start, a busy machine could use it up in
+# an earlier phase (T3). Where the wait is real, the deadline is under a second
+# and the peer holds for ten, so a bound of five tells the two apart.
 
 
 @pytest.fixture
-def held_resolver(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
+def held_resolver(monkeypatch: pytest.MonkeyPatch) -> Iterator[HeldResolver]:
     """A resolver that answers only when the test ends."""
-    release = threading.Event()
-    asked: list[str] = []
-
-    def resolve(host: str, *args: object) -> list[object]:
-        asked.append(host)
-        release.wait(10)
-        raise socket.gaierror("released")
-
-    monkeypatch.setattr(_http, "_getaddrinfo", resolve)
-    yield asked
-    release.set()
+    resolver = HeldResolver(monkeypatch)
+    yield resolver
+    resolver.release()
 
 
 @pytest.mark.spec("TRN-64")
-def test_the_deadline_bounds_name_resolution(held_resolver: list[str]) -> None:
+def test_the_deadline_bounds_name_resolution(held_resolver: HeldResolver) -> None:
     pool = Pool(Origin.parse("http://inventory.test"))
-    started = now()
+    started = held_resolver.clock.at
     error = fails(pool, deadline=started + 0.2)
     assert (error.kind, error.message, error.phase) == (
         "timeout",
         _NOT_SENT,
         "before writing",
     )
-    assert now() - started < 1
-    assert held_resolver == ["inventory.test"]
+    assert held_resolver.clock.at == started + 0.2
+    assert held_resolver.asked == ["inventory.test"]
 
 
 @pytest.mark.spec("TRN-64")
 def test_the_connect_cap_bounds_a_call_with_no_deadline(
-    held_resolver: list[str], monkeypatch: pytest.MonkeyPatch
+    held_resolver: HeldResolver, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(_http, "CONNECT_CAP", 0.2)
     error = fails(Pool(Origin.parse("http://inventory.test")))
@@ -958,10 +960,11 @@ def test_the_connect_cap_bounds_a_call_with_no_deadline(
 
 @pytest.mark.spec("TRN-64")
 def test_the_earlier_of_the_cap_and_the_deadline_decides_the_kind(
-    held_resolver: list[str], monkeypatch: pytest.MonkeyPatch
+    held_resolver: HeldResolver, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(_http, "CONNECT_CAP", 0.2)
-    error = fails(Pool(Origin.parse("http://inventory.test")), deadline=now() + 5)
+    pool = Pool(Origin.parse("http://inventory.test"))
+    error = fails(pool, deadline=held_resolver.clock.at + 5)
     assert error.kind == "unavailable"
 
 
@@ -984,7 +987,7 @@ def test_the_deadline_bounds_connecting(unaccepting: tuple[str, int]) -> None:
     started = now()
     error = fails(pool, deadline=started + 0.3)
     assert (error.kind, error.message) == ("timeout", _NOT_SENT)
-    assert now() - started < 1
+    assert now() - started < 5
 
 
 @pytest.mark.spec("TRN-64")
@@ -999,23 +1002,28 @@ def test_the_deadline_bounds_the_tls_handshake(
         _NOT_SENT,
         "before writing",
     )
-    assert now() - started < 1
+    assert now() - started < 5
 
 
 @pytest.mark.spec("TRN-64")
 def test_the_deadline_bounds_writing(
-    provide: Callable[..., tuple[Pool, Provider]],
+    provide: Callable[..., tuple[Pool, Provider]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    clock = Clock()
+    monkeypatch.setattr(_http, "_now", clock)
     pool, _ = provide(hold)
     started = now()
-    error = fails(pool, deadline=started + 0.3, body=b"[" + b"0," * 2_000_000 + b"0]")
+    error = fails(pool, deadline=clock.at + 0.3, body=b"[" + b"0," * 2_000_000 + b"0]")
     assert (error.kind, error.message, error.phase) == ("timeout", _LATE, "writing")
-    assert now() - started < 1
+    assert now() - started < 5
 
 
-def drip(head: bytes, drops: bytes) -> Script:
+def drip(head: bytes, drops: bytes, read: list[float]) -> Script:
+    """Send ``drops`` a byte at a time, and note when the request was read."""
+
     def script(sock: socket.socket) -> None:
         read_request(sock)
+        read.append(now())
         sock.sendall(head)
         wait = threading.Event()
         for byte in drops:
@@ -1032,36 +1040,24 @@ def drip(head: bytes, drops: bytes) -> Script:
     [
         (
             b"HTTP/1.1 200 OK\r\n",
-            b"X-Drip: " + b"a" * 40 + b"\r\nContent-Length: 0\r\n\r\n",
+            b"X-Drip: " + b"a" * 200 + b"\r\nContent-Length: 0\r\n\r\n",
         ),
-        (b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n", b"a" * 40),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\n", b"a" * 200),
     ],
     ids=["header", "body"],
 )
 def test_the_deadline_cuts_a_drip(
-    provide: Callable[..., tuple[Pool, Provider]], head: bytes, drops: bytes
+    provide: Callable[..., tuple[Pool, Provider]],
+    monkeypatch: pytest.MonkeyPatch,
+    head: bytes,
+    drops: bytes,
 ) -> None:
-    pool, _ = provide(drip(head, drops))
-    started = now()
-    error = fails(pool, deadline=started + 0.3)
+    read: list[float] = []
+    monkeypatch.setattr(_http, "_now", lambda: now() - read[0] if read else -10.0)
+    pool, _ = provide(drip(head, drops, read))
+    error = fails(pool, deadline=0.3)
     assert (error.kind, error.message, error.phase) == ("timeout", _LATE, "reading")
-    assert now() - started < 1
-
-
-class Clock:
-    """This host's clock, held still by the test.
-
-    It starts at a whole number of seconds: from the host's own reading, a
-    second added and then taken away can come back a rounding step over one
-    (255.6317825229074 + 1.0 - 255.6317825229074), and a test of a boundary
-    in time would pass or fail with the host's uptime.
-    """
-
-    def __init__(self) -> None:
-        self.at = 1000.0
-
-    def __call__(self) -> float:
-        return self.at
+    assert now() - read[0] < 5
 
 
 @pytest.mark.spec("TRN-64")
@@ -1136,8 +1132,8 @@ def test_a_first_send_refused_on_a_reused_connection_moves_to_one_new_connection
 
     def first(sock: socket.socket) -> None:
         read_request(sock)
+        ends.append(sock)  # before the answer, which lets the test go on
         sock.sendall(OK)
-        ends.append(sock)
         provider.release.wait(10)
 
     pool, provider = provide(first, answer(OK))
@@ -1182,8 +1178,8 @@ def test_the_replacement_connection_is_the_only_one(
 
     def first(sock: socket.socket) -> None:
         read_request(sock)
+        ends.append(sock)  # before the answer, which lets the test go on
         sock.sendall(OK)
-        ends.append(sock)
         provider.release.wait(10)
 
     pool, provider = provide(first, lambda sock: None)
@@ -1466,11 +1462,8 @@ def test_a_connection_has_nodelay_and_keepalive(
 
 
 def test_a_refused_port_is_unavailable() -> None:
-    probe = socket.socket()
-    probe.bind(("127.0.0.1", 0))
-    port = probe.getsockname()[1]
-    probe.close()
-    error = fails(Pool(Origin.parse(f"http://127.0.0.1:{port}")))
+    with loopback.refusing() as port:
+        error = fails(Pool(Origin.parse(f"http://127.0.0.1:{port}")))
     assert (error.kind, error.message) == (
         "unavailable",
         f"the provider at http://127.0.0.1:{port} could not be reached: "
@@ -1494,45 +1487,63 @@ def test_a_name_that_does_not_resolve_is_unavailable(
 
 
 def _two_addresses(
-    monkeypatch: pytest.MonkeyPatch, first: tuple[str, int], second: tuple[str, int]
-) -> None:
+    monkeypatch: pytest.MonkeyPatch, second: tuple[str, int]
+) -> tuple[Clock, list[float | None]]:
+    """A name with two addresses, of which the first never answers a connect.
+
+    That connect takes no real time: the clock moves by as long as it was to
+    last, and the list has each such wait.
+    """
+    first = ("192.0.2.1", 80)
+    clock = Clock()
+    waits: list[float | None] = []
+
+    class Unanswered(socket.socket):
+        def connect(self, address: tuple[Any, ...] | str | Buffer) -> None:
+            if address != first:
+                return super().connect(address)
+            wait = self.gettimeout()
+            waits.append(wait)
+            clock.at += wait or 0
+            raise TimeoutError
+
     def resolve(*args: object) -> list[object]:
         return [
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", first),
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", second),
         ]
 
+    sockets = SimpleNamespace(**{**vars(socket), "socket": Unanswered})
+    monkeypatch.setattr(_http, "socket", sockets)
+    monkeypatch.setattr(_http, "_now", clock)
     monkeypatch.setattr(_http, "_getaddrinfo", resolve)
+    return clock, waits
 
 
 @pytest.mark.spec("TRN-64")
 def test_each_address_gets_its_share_of_the_connect_phase(
     monkeypatch: pytest.MonkeyPatch,
-    unaccepting: tuple[str, int],
     server: Callable[[str], tuple[socket.socket, list[bytes]]],
 ) -> None:
     listener, seen = server("127.0.0.1")
-    _two_addresses(monkeypatch, unaccepting, listener.getsockname())
-    monkeypatch.setattr(_http, "PER_ADDRESS", 0.05)
-    started = now()
-    assert (
-        call(Pool(Origin.parse("http://inventory.test")), deadline=started + 1.0).status
-        == 200
-    )
-    assert now() - started >= 0.45
+    clock, waits = _two_addresses(monkeypatch, listener.getsockname())
+    pool = Pool(Origin.parse("http://inventory.test"))
+    assert call(pool, deadline=clock.at + 8).status == 200
+    assert waits == [4]
     assert len(seen) == 1
 
 
 @pytest.mark.spec("TRN-64")
 def test_the_share_is_at_least_the_floor(
     monkeypatch: pytest.MonkeyPatch,
-    unaccepting: tuple[str, int],
     server: Callable[[str], tuple[socket.socket, list[bytes]]],
 ) -> None:
     listener, seen = server("127.0.0.1")
-    _two_addresses(monkeypatch, unaccepting, listener.getsockname())
-    error = fails(Pool(Origin.parse("http://inventory.test")), deadline=now() + 0.4)
+    clock, waits = _two_addresses(monkeypatch, listener.getsockname())
+    pool = Pool(Origin.parse("http://inventory.test"))
+    error = fails(pool, deadline=clock.at + _http.PER_ADDRESS)
     assert (error.kind, error.message) == ("timeout", _NOT_SENT)
+    assert waits == [_http.PER_ADDRESS]
     assert seen == []
 
 
@@ -1794,10 +1805,10 @@ def test_a_hostile_field_line_is_refused_in_linear_time(
     provide: Callable[..., tuple[Pool, Provider]], line: bytes
 ) -> None:
     pool, _ = provide(answer(b"HTTP/1.1 200 OK\r\n" + line + b"\r\n\r\n"))
-    started = now()
-    error = fails(pool, deadline=started + 5)
+    started = time.thread_time()  # this thread's own work, not its waits
+    error = fails(pool, deadline=now() + 30)
     assert error.message.endswith("did not answer in HTTP/1.1")
-    assert now() - started < 1
+    assert time.thread_time() - started < 1
 
 
 @pytest.mark.filterwarnings(
@@ -2006,36 +2017,457 @@ def test_a_client_error_leaves_no_frame_below_exchange(
 
 # A resolution that outlives its callers
 
+_LOOKUP = _http._Lookup
+
 
 @pytest.mark.spec("TRN-64")
 def test_a_resolution_every_caller_gave_up_on_is_forgotten(
+    held_resolver: HeldResolver,
     monkeypatch: pytest.MonkeyPatch,
     server: Callable[[str], tuple[socket.socket, list[bytes]]],
 ) -> None:
     listener, seen = server("127.0.0.1")
     address = listener.getsockname()
-    stuck = threading.Event()
-    asked: list[int] = []
+    asked: list[str] = []
 
     def resolve(host: str, *args: object) -> list[object]:
-        asked.append(1)
-        if len(asked) == 1:
-            stuck.wait(10)
-            raise socket.gaierror("released")
+        asked.append(host)
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", address)]
 
-    monkeypatch.setattr(_http, "_getaddrinfo", resolve)
     pool = Pool(Origin.parse("http://inventory.test"))
     try:
-        error = fails(pool, deadline=now() + 0.2)
+        error = fails(pool, deadline=held_resolver.clock.at + 0.2)
         assert (error.kind, error.message) == ("timeout", _NOT_SENT)
         assert pool._lookup is None
-        assert call(pool, deadline=now() + 5) == Response(200, b"{}")
-        assert asked == [1, 1]
+        # The first resolution is still held; the next call starts its own.
+        with monkeypatch.context() as answering:
+            answering.setattr(_http, "_getaddrinfo", resolve)
+            answering.setattr(_http, "_Lookup", _LOOKUP)
+            found = call(pool, deadline=held_resolver.clock.at + 30)
+        assert found == Response(200, b"{}")
+        assert held_resolver.asked == asked == ["inventory.test"]
         assert len(seen) == 1
     finally:
-        stuck.set()
         pool.close()
+
+
+# At most four resolutions of one origin's name (ADR 0039 Decision 5)
+
+
+class Held:
+    """One resolution of the stand-in resolver, which the test ends."""
+
+    def __init__(self, thread: threading.Thread) -> None:
+        self.thread = thread
+        self.end = threading.Event()
+        self.found = False
+
+
+class Resolver:
+    """A resolver that holds each resolution until the test ends that one.
+
+    One that ends with a failure names its place in the order they began, so a
+    test can tell whose failure a call took.
+
+    The client's clock stands at ``at``. So a call that is to give up has its
+    time at its wait for the name, however long the machine takes to get there
+    (T3).
+    """
+
+    def __init__(self, address: tuple[object, ...]) -> None:
+        self.at = now()
+        self.address = address
+        self.held: list[Held] = []
+        self.changed = threading.Condition()
+
+    def __call__(self, host: str, *args: object) -> list[object]:
+        held = Held(threading.current_thread())
+        with self.changed:
+            place = len(self.held)
+            self.held.append(held)
+            self.changed.notify_all()
+        if not held.end.wait(30) or not held.found:
+            raise socket.gaierror(f"resolution {place}")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", self.address)]
+
+    def began(self, count: int) -> None:
+        """Wait until ``count`` resolutions have begun, and no more have."""
+        with self.changed:
+            assert self.changed.wait_for(lambda: len(self.held) >= count, 10)
+            assert len(self.held) == count
+
+    def release(self, place: int, *, found: bool) -> None:
+        """End one resolution, with addresses or a failure, and its thread."""
+        held = self.held[place]
+        held.found = found
+        held.end.set()
+        held.thread.join(10)
+        assert not held.thread.is_alive()
+
+    def fill(self, pool: Pool, count: int = 4) -> None:
+        """Leave ``count`` resolutions running that no call waits on."""
+        for _ in range(count):
+            assert fails(pool, deadline=self.at + 0.05).kind == "timeout"
+        assert len(pool._running) == count
+        self.began(count)
+        assert pool._lookup is None
+        CountingEvent.waiting = 0
+
+    def finish(self) -> None:
+        for held in self.held:
+            held.end.set()
+        for held in self.held:
+            held.thread.join(10)
+            assert not held.thread.is_alive()
+
+
+class Caller:
+    """A call on a thread of its own, and how it ended."""
+
+    def __init__(self, pool: Pool) -> None:
+        self.pool = pool
+        self.outcome: Response | ClientError | None = None
+        self.thread = threading.Thread(target=self._run)
+        self.thread.start()
+
+    def _run(self) -> None:
+        try:
+            self.outcome = call(self.pool, deadline=now() + 20)
+        except ClientError as error:
+            self.outcome = error
+
+    def ended(self) -> Response | ClientError | None:
+        self.thread.join(10)
+        assert not self.thread.is_alive()
+        return self.outcome
+
+
+SERVED = Response(200, b"{}")
+
+
+def waits(count: int) -> None:
+    """Wait until calls have begun ``count`` waits since the last ``fill``."""
+    with CountingEvent.changed:
+        assert CountingEvent.changed.wait_for(
+            lambda: CountingEvent.waiting >= count, 10
+        )
+        assert CountingEvent.waiting == count
+
+
+def unresolved(outcome: object, place: int) -> None:
+    """The call failed on resolution number ``place``, and on no other."""
+    assert isinstance(outcome, ClientError)
+    assert (outcome.kind, outcome.message) == (
+        "unavailable",
+        "the provider at http://inventory.test could not be reached: "
+        "its name did not resolve",
+    )
+    assert outcome.cause == f"gaierror: 'resolution {place}'"
+
+
+@pytest.fixture
+def resolver(
+    monkeypatch: pytest.MonkeyPatch,
+    server: Callable[[str], tuple[socket.socket, list[bytes]]],
+) -> Iterator[Resolver]:
+    listener, _ = server("127.0.0.1")
+    made = Resolver(listener.getsockname())
+    real = _http._Lookup
+
+    def lookup() -> _http._Lookup:
+        counted = real()
+        counted.done = CountingEvent()
+        return counted
+
+    monkeypatch.setattr(_http, "_now", lambda: made.at)
+    monkeypatch.setattr(_http, "_getaddrinfo", made)
+    monkeypatch.setattr(_http, "_Lookup", lookup)
+    monkeypatch.setattr(CountingEvent, "waiting", 0)
+    yield made
+    made.finish()
+
+
+@pytest.fixture
+def capped(resolver: Resolver) -> Iterator[Pool]:
+    """A pool that asks ``resolver``, which holds every resolution."""
+    pool = Pool(Origin.parse("http://inventory.test"))
+    yield pool
+    resolver.finish()
+    pool.close()
+
+
+@pytest.mark.spec("TRN-64")
+def test_calls_that_give_up_leave_at_most_four_resolutions(
+    resolver: Resolver, capped: Pool
+) -> None:
+    for _ in range(12):
+        error = fails(capped, deadline=resolver.at + 0.05)
+        assert (error.kind, error.message, error.phase) == (
+            "timeout",
+            _NOT_SENT,
+            "before writing",
+        )
+    resolver.began(4)
+    assert len(capped._running) == 4
+
+
+@pytest.mark.spec("TRN-64")
+def test_a_call_with_no_deadline_made_while_four_run_ends_at_its_connect_bound(
+    resolver: Resolver, capped: Pool
+) -> None:
+    resolver.fill(capped)
+    with pytest.raises(ClientError) as raised:
+        exchange(capped, TARGET, lambda: FIELDS, BODY, None, resolver.at + 0.1)
+    assert raised.value.kind == "unavailable"
+    assert "could not be reached: no connection within 0.1 s" in raised.value.message
+    resolver.began(4)
+
+
+def test_a_call_made_while_four_run_uses_the_addresses_of_the_first_to_end(
+    resolver: Resolver, capped: Pool
+) -> None:
+    resolver.fill(capped)
+    caller = Caller(capped)
+    waits(1)
+    resolver.release(0, found=True)
+    assert caller.ended() == SERVED
+    resolver.began(4)
+    assert len(capped._running) == 3
+    # The addresses are not kept: the next call starts a resolution.
+    after = Caller(capped)
+    resolver.began(5)
+    resolver.release(4, found=True)
+    assert after.ended() == SERVED
+
+
+@pytest.mark.parametrize("found", [True, False])
+def test_a_call_made_while_four_run_starts_its_own_when_the_first_to_end_failed(
+    resolver: Resolver, capped: Pool, found: bool
+) -> None:
+    resolver.fill(capped)
+    caller = Caller(capped)
+    waits(1)
+    resolver.release(0, found=False)
+    waits(2)
+    resolver.began(5)
+    assert len(capped._running) == 4
+    resolver.release(4, found=found)
+    if found:
+        assert caller.ended() == SERVED
+    else:
+        unresolved(caller.ended(), 4)
+
+
+def test_one_of_two_calls_takes_the_place_a_failure_frees_and_the_other_waits_on(
+    resolver: Resolver, capped: Pool
+) -> None:
+    resolver.fill(capped)
+    callers = [Caller(capped), Caller(capped)]
+    waits(2)
+    resolver.release(0, found=False)
+    waits(4)
+    resolver.began(5)
+    assert len(capped._running) == 4
+    assert capped._lookup is not None
+    assert capped._lookup.waiting == 1
+    resolver.release(4, found=True)
+    assert [caller.ended() for caller in callers] == [SERVED, SERVED]
+    resolver.began(5)
+
+
+def test_the_call_that_started_the_fourth_waits_on_it_while_another_is_served(
+    resolver: Resolver, capped: Pool
+) -> None:
+    resolver.fill(capped, 3)
+    starter = Caller(capped)
+    waits(1)
+    resolver.began(4)
+    later = Caller(capped)
+    waits(2)
+    resolver.release(1, found=True)
+    assert later.ended() == SERVED
+    assert capped._lookup is not None
+    assert capped._lookup.waiting == 1
+    resolver.release(3, found=False)
+    unresolved(starter.ended(), 3)
+    resolver.began(4)
+
+
+def test_a_call_made_while_three_run_is_not_served_by_an_older_one(
+    resolver: Resolver, capped: Pool
+) -> None:
+    resolver.fill(capped, 3)
+    caller = Caller(capped)
+    waits(1)
+    resolver.began(4)
+    resolver.release(0, found=True)
+    resolver.release(3, found=False)
+    unresolved(caller.ended(), 3)
+
+
+@pytest.mark.parametrize("found", [True, False])
+def test_no_resolution_is_counted_once_every_one_has_ended(
+    resolver: Resolver, capped: Pool, found: bool
+) -> None:
+    resolver.fill(capped)
+    for place in range(4):
+        resolver.release(place, found=found)
+        assert len(capped._running) == 3 - place
+
+
+def test_each_origin_gets_four_resolutions(resolver: Resolver, capped: Pool) -> None:
+    other = Pool(Origin.parse("http://orders.test"))
+    resolver.fill(capped)
+    for _ in range(12):
+        assert fails(other, deadline=resolver.at + 0.05).kind == "timeout"
+    resolver.began(8)
+    assert (len(capped._running), len(other._running)) == (4, 4)
+    other.close()
+
+
+@pytest.mark.filterwarnings(
+    "ignore:This process .* is multi-threaded:DeprecationWarning"
+)
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="fork is POSIX only")
+def test_a_forked_child_counts_its_resolutions_from_zero(
+    resolver: Resolver, capped: Pool
+) -> None:
+    resolver.fill(capped)
+    caller = Caller(capped)
+    waits(1)
+    child = os.fork()
+    if child == 0:  # pragma: no cover (the child's outcome is its exit status)
+        status = 1
+        try:
+            resolver.held, resolver.changed = [], threading.Condition()
+            CountingEvent.changed = threading.Condition()
+            if not capped._running and capped._first is None:
+                resolver.fill(capped)
+                fails(capped, deadline=resolver.at + 0.05)
+                resolver.began(4)
+                status = 0
+        finally:
+            os._exit(status)
+    _, code = os.waitpid(child, 0)
+    assert os.waitstatus_to_exitcode(code) == 0
+    # The parent's own count and its waiting call are as they were.
+    assert len(capped._running) == 4
+    resolver.release(0, found=True)
+    assert caller.ended() == SERVED
+
+
+def test_a_pool_used_in_another_process_counts_its_resolutions_from_zero(
+    resolver: Resolver, capped: Pool
+) -> None:
+    resolver.fill(capped)
+    capped._pid = -1
+    caller = Caller(capped)
+    waits(1)
+    resolver.began(5)
+    # One the pool no longer counts takes no place from it as it ends.
+    resolver.release(0, found=True)
+    assert len(capped._running) == 1
+    resolver.release(4, found=False)
+    unresolved(caller.ended(), 4)
+    assert not capped._running
+
+
+def test_a_resolution_thread_that_cannot_start_frees_its_place(
+    resolver: Resolver, capped: Pool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resolver.fill(capped)
+    caller = Caller(capped)
+    waits(1)
+    real = threading.Thread.start
+
+    def start(thread: threading.Thread) -> None:
+        if thread.name == "neolith-resolve":
+            raise RuntimeError("can't start new thread")
+        real(thread)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(threading.Thread, "start", start)
+        resolver.release(0, found=False)
+        error = caller.ended()
+    assert isinstance(error, ClientError)
+    assert error.cause.startswith("RuntimeError")
+    assert len(capped._running) == 3
+    after = Caller(capped)
+    resolver.began(5)
+    resolver.release(4, found=True)
+    assert after.ended() == SERVED
+
+
+def test_an_interrupted_start_leaves_no_resolution_running_uncounted(
+    resolver: Resolver, capped: Pool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Thread.start waits for the new thread, so an interrupt can end it when
+    # the thread already runs.
+    real = threading.Thread.start
+    begun: list[threading.Thread] = []
+
+    def start(thread: threading.Thread) -> None:
+        real(thread)
+        begun.append(thread)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patched:
+        patched.setattr(threading.Thread, "start", start)
+        with pytest.raises(KeyboardInterrupt):
+            call(capped, deadline=now() + 5)
+    begun[0].join(10)
+    assert not begun[0].is_alive()
+    resolver.began(0)
+    assert not capped._running
+    assert capped._lookup is None
+
+
+def test_a_call_whose_time_is_up_when_the_first_to_end_fails_starts_none(
+    resolver: Resolver, capped: Pool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    late = threading.Event()
+    monkeypatch.setattr(_http, "_now", lambda: resolver.at + 60 * late.is_set())
+    resolver.fill(capped)
+    caller = Caller(capped)
+    waits(1)
+    late.set()
+    resolver.release(0, found=False)
+    error = caller.ended()
+    assert isinstance(error, ClientError)
+    assert error.kind == "unavailable"
+    assert "no connection within 10 seconds" in error.message
+    resolver.began(4)
+
+
+def test_a_resolution_that_cannot_wake_the_waiting_calls_holds_up_no_other_call(
+    resolver: Resolver, capped: Pool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An interrupt in Event.wait can leave the event's own lock held, and set()
+    # then never returns. The pool's lock must not be held around it.
+    resolver.fill(capped)
+    caller = Caller(capped)
+    waits(1)
+    first = capped._first
+    assert first is not None
+    real, waking, go = first.done.set, threading.Event(), threading.Event()
+
+    def stuck() -> None:
+        waking.set()
+        go.wait(30)
+        real()
+
+    monkeypatch.setattr(first.done, "set", stuck)
+    try:
+        resolver.held[0].found = True
+        resolver.held[0].end.set()
+        assert waking.wait(10)
+        after = Caller(capped)
+        resolver.began(5)
+        resolver.release(4, found=True)
+        assert after.ended() == SERVED
+    finally:
+        go.set()
+    assert caller.ended() == SERVED
 
 
 class Bug(Exception):

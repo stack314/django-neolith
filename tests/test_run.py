@@ -5,7 +5,8 @@ A process hosts one set of apps, and Drain answers a signal, so every test
 of the command line starts ``python -m neolith`` as a process of its own,
 in a directory that holds the deployer's settings module. A test holds a
 request in flight through named pipes (``tests/run_apps/desk/views.py``),
-and waits on lines the host prints, never on time (T3).
+and waits on lines the host prints, never on time (T3). The databases are
+SQLite files, or on the server ``tests/databases.py`` names.
 """
 
 import contextlib
@@ -18,7 +19,6 @@ import os
 import queue
 import signal
 import socket
-import sqlite3
 import subprocess
 import sys
 import textwrap
@@ -34,11 +34,10 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from neolith import __version__, _checks, _cli, _server
-from tests import loopback
+from tests import databases, loopback
 from tests.hosting import NEOLITH_KEYS
 
 DESK = "tests.run_apps.desk"
-SQLITE = "django.db.backends.sqlite3"
 # A bound no test waits out: a test that would wait for it fails on its own
 # timeout instead.
 LONG = 600
@@ -81,21 +80,23 @@ sys.exit(main(sys.argv[1:]))
 
 class Site:
     """A directory with the deployer's settings module ``deployer``, a
-    SQLite file per app, and the pipes the desk app's views wait on."""
+    database per app, and the pipes the desk app's views wait on."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, given: databases.Databases) -> None:
         self.root = root
+        self.given = given
         self.pipes = root / "pipes"
         self.pipes.mkdir()
 
-    def database(self, label: str) -> Path:
-        return self.root / f"{label}.sqlite3"
+    def database(self, label: str) -> dict[str, str]:
+        return self.given.entry(label)
 
     def databases(self, *labels: str) -> dict[str, dict[str, str]]:
-        return {
-            label: {"ENGINE": SQLITE, "NAME": str(self.database(label))}
-            for label in labels
-        }
+        return self.given.entries(*labels)
+
+    def touched(self, *labels: str) -> list[str]:
+        """The labels in whose database anything was made."""
+        return [label for label in labels if databases.touched(self.database(label))]
 
     def deployer(
         self, neolith: dict[str, Any] | None = None, *, below: str = ""
@@ -265,8 +266,12 @@ class Served:
 
 
 @pytest.fixture
-def site(tmp_path: Path) -> Site:
-    return Site(tmp_path)
+def site(
+    tmp_path: Path,
+    django_db_blocker: Any,  # noqa: ANN401
+) -> Iterator[Site]:
+    with django_db_blocker.unblock(), databases.given(tmp_path) as given:
+        yield Site(tmp_path, given)
 
 
 @pytest.fixture
@@ -365,7 +370,7 @@ def test_a_mistake_in_the_arguments_exits_with_usage_and_status_2(
     ran = site.neolith(*arguments)
     assert ran.returncode == 2, ran.stderr
     assert "usage: neolith" in ran.stderr
-    assert not site.database("desk").exists()
+    assert not site.touched("desk")
 
 
 @pytest.mark.spec("APP-16")
@@ -456,7 +461,7 @@ def test_the_console_script_finds_modules_from_the_working_directory(
         env={**site.env(), "PYTHONPATH": os.pathsep.join(sys.path)},
     )
     assert ran.returncode == 0, ran.stderr
-    assert site.database("desk").exists()
+    assert site.touched("desk") == ["desk"]
 
 
 @pytest.mark.spec("APP-1")
@@ -492,7 +497,7 @@ def test_a_closed_standard_stream_changes_no_outcome(
     )
     assert ran.returncode == status, ran.stderr
     assert "Traceback" not in ran.stderr
-    assert site.database("desk").exists() is (command == "migrate")
+    assert site.touched("desk") == (["desk"] if command == "migrate" else [])
 
 
 def test_the_host_s_log_is_printed_once_beside_the_refusals(
@@ -576,7 +581,7 @@ def test_a_settings_module_of_the_wrong_kind_is_refused(
     ran = site.neolith(command, DESK, "--settings", "deployer", lazy=lazy)
     assert ran.returncode == 1, ran.stderr
     assert message in ran.stderr.splitlines()[0] + ran.stderr, ran.stderr
-    assert not site.database("desk").exists()
+    assert not site.touched("desk")
 
 
 @pytest.mark.spec("APP-16")
@@ -687,27 +692,25 @@ def test_a_phase_that_refuses_stops_the_host_before_the_next(
     assert "neolith: serving" not in printed
 
 
+@pytest.mark.data_path
 @pytest.mark.conformance_case("lifecycle_the_host_never_changes_a_schema")
 @pytest.mark.spec("APP-33", "APP-46")
 def test_a_host_never_changes_a_schema_itself(site: Site) -> None:
-    """Neither a missing file nor a file whose app is not migrated is
-    created or changed by starting the host."""
+    """Neither a missing file, or a server's empty database, nor a database
+    whose app is not migrated is created or changed by starting the host."""
     site.deployer()
     ran = site.neolith("run", DESK, "--settings", "deployer")
     assert ran.returncode == 1
-    assert not site.database("desk").exists()
-    connection = sqlite3.connect(site.database("desk"))
-    connection.execute("CREATE TABLE other (id INTEGER)")
-    connection.commit()
-    connection.close()
-    before = site.database("desk").read_bytes()
+    assert not site.touched("desk")
+    databases.execute(site.database("desk"), "CREATE TABLE other (id INTEGER)")
+    before = databases.content(site.database("desk"))
     ran = site.neolith("run", DESK, "--settings", "deployer")
     assert ran.returncode == 1
     assert (
         "neolith: (neolith.E009) app desk: database desk has 1 unapplied "
         "migrations, the first is 0001_initial; run the migrate step" in ran.stderr
     )
-    assert site.database("desk").read_bytes() == before
+    assert databases.content(site.database("desk")) == before
 
 
 @pytest.mark.conformance_case("lifecycle_an_address_in_use_stops_the_host")
@@ -727,13 +730,14 @@ def test_an_address_in_use_stops_the_host(site: Site) -> None:
     assert "neolith: serving" not in ran.stdout
 
 
-# One app, alone, on SQLite (spec 06, item 5).
+# One app, alone (spec 06, item 5).
 
 
+@pytest.mark.data_path
 @pytest.mark.conformance_case("lifecycle_one_app_boots_alone")
 @pytest.mark.spec("APP-23", "APP-38", "APP-43")
 @pytest.mark.parametrize("bind", ["127.0.0.1:0", "[::1]:0"], ids=["ipv4", "ipv6"])
-def test_one_app_boots_alone_on_sqlite_and_stops(
+def test_one_app_boots_alone_and_stops(
     site: Site, served: Callable[..., Served], bind: str
 ) -> None:
     if bind.startswith("["):
@@ -741,17 +745,10 @@ def test_one_app_boots_alone_on_sqlite_and_stops(
     site.deployer()
     migrated = site.migrate()
     assert migrated.returncode == 0, migrated.stderr
-    connection = sqlite3.connect(site.database("desk"))
-    tables = sorted(
-        row[0]
-        for row in connection.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'"
-        )
+    assert databases.tables(site.database("desk")) == ["desk_note", "django_migrations"]
+    databases.execute(
+        site.database("desk"), "INSERT INTO desk_note (text) VALUES ('one'), ('two')"
     )
-    connection.execute("INSERT INTO desk_note (text) VALUES ('one'), ('two')")
-    connection.commit()
-    connection.close()
-    assert tables == ["desk_note", "django_migrations", "sqlite_sequence"]
     host = served(bind=bind)
     port = host.serving()
     line = host.seen[-1][1]
@@ -796,7 +793,7 @@ def test_a_request_in_flight_finishes_and_nothing_new_is_served(
     host.wait_for("neolith: draining: ")
     # No new connection, and the idle one is closed, so a request sent on
     # it is not served.
-    with pytest.raises(ConnectionRefusedError):
+    with loopback.refusing(port), pytest.raises(ConnectionRefusedError):
         connect(port)
     assert closed_by_server(idle)
     with contextlib.suppress(OSError):
@@ -1728,6 +1725,7 @@ def test_the_version_is_printed_without_a_command_or_a_host(site: Site) -> None:
 # The migrate step.
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-48")
 @pytest.mark.parametrize(
     ("apps", "neolith", "below", "refusal"),
@@ -1784,9 +1782,10 @@ def test_an_edge_into_a_hosted_app_is_refused_from_every_kind_of_app(
     ran = site.migrate(*apps)
     assert ran.returncode == 1, ran.stderr
     assert f"neolith: (neolith.E013) {refusal}" in ran.stderr.splitlines(), ran.stderr
-    assert [label for label in hosted if site.database(label).exists()] == []
+    assert site.touched(*hosted) == []
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-23")
 def test_the_migrate_step_migrates_each_app_on_its_own_database(site: Site) -> None:
     site.deployer({"DATABASES": site.databases("desk", "fresh")})
@@ -1795,13 +1794,11 @@ def test_the_migrate_step_migrates_each_app_on_its_own_database(site: Site) -> N
     assert ran.stdout.index("Migrating app desk on database desk") < ran.stdout.index(
         "Migrating app fresh on database fresh"
     )
-    rows = {}
-    for label in ("desk", "fresh"):
-        connection = sqlite3.connect(site.database(label))
-        rows[label] = sorted(
-            connection.execute("SELECT app, name FROM django_migrations")
-        )
-        connection.close()
+    applied = "SELECT app, name FROM django_migrations"
+    rows = {
+        label: sorted(databases.rows(site.database(label), applied))
+        for label in ("desk", "fresh")
+    }
     assert rows == {
         "desk": [("desk", "0001_initial")],
         "fresh": [("fresh", "0001_initial"), ("fresh", "0002_more")],
@@ -1811,6 +1808,7 @@ def test_the_migrate_step_migrates_each_app_on_its_own_database(site: Site) -> N
     assert "No migrations to apply." in again.stdout
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-47", "APP-48")
 @pytest.mark.parametrize(
     ("apps", "refusals"),
@@ -1857,9 +1855,10 @@ def test_the_migrate_step_refuses_before_it_touches_a_database(
         "neolith: the migrate step refused before it touched a database:",
         *(f"neolith: {refusal}" for refusal in refusals),
     ]
-    assert [label for label in labels if site.database(label).exists()] == []
+    assert site.touched(*labels) == []
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-49")
 def test_the_migrate_step_stops_at_the_first_failure_and_says_what_it_did(
     site: Site,
@@ -1876,9 +1875,10 @@ def test_the_migrate_step_stops_at_the_first_failure_and_says_what_it_did(
         "neolith: not migrated: fresh",
     ]
     assert "Migrating app fresh" not in ran.stdout
-    assert not site.database("fresh").exists()
+    assert not site.touched("fresh")
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-49")
 def test_an_app_that_fails_partway_is_named_with_what_was_applied(
     site: Site,
@@ -1895,6 +1895,7 @@ def test_an_app_that_fails_partway_is_named_with_what_was_applied(
     ]
 
 
+@pytest.mark.data_path
 @pytest.mark.parametrize(
     ("app", "refusal"),
     [
@@ -1919,7 +1920,7 @@ def test_the_migrate_step_judges_every_app_s_migrations_as_django_does(
     ran = site.migrate(DESK, app)
     assert ran.returncode == 1, ran.stderr
     assert any(line.startswith(refusal) for line in ran.stderr.splitlines()), ran.stderr
-    assert not site.database("desk").exists()
+    assert not site.touched("desk")
 
 
 # The migrate step in a host built by a settings module.
@@ -1957,6 +1958,7 @@ def _project(site: Site, neolith: dict[str, Any]) -> Callable[..., Any]:
     return manage
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-50")
 def test_the_check_reports_what_boot_would_refuse_and_writes_nothing(
     site: Site,
@@ -1964,27 +1966,31 @@ def test_the_check_reports_what_boot_would_refuse_and_writes_nothing(
     manage = _project(site, {"DATABASES": site.databases("desk")})
     ran = manage("migrateapps", "--check")
     assert ran.returncode == 1
-    assert "(neolith.E018) database desk: no database at its NAME;" in ran.stderr
-    assert not site.database("desk").exists()
-    connection = sqlite3.connect(site.database("desk"))
-    connection.execute("CREATE TABLE other (id INTEGER)")
-    connection.commit()
-    connection.close()
-    before = site.database("desk").read_bytes()
+    # Only SQLite has a state before a schema (APP-31); an empty database on a
+    # server is judged by its migrations (APP-33).
+    refusal = {
+        "sqlite": "(neolith.E018) database desk: no database at its NAME;",
+        "postgresql": "(neolith.E009) app desk: database desk has 1 unapplied ",
+    }[site.given.vendor]
+    assert refusal in ran.stderr
+    assert not site.touched("desk")
+    databases.execute(site.database("desk"), "CREATE TABLE other (id INTEGER)")
+    before = databases.content(site.database("desk"))
     ran = manage("migrateapps", "--check")
     assert ran.returncode == 1
     assert (
         "(neolith.E009) app desk: database desk has 1 unapplied migrations, the "
         "first is 0001_initial; run the migrate step" in ran.stderr
     )
-    assert site.database("desk").read_bytes() == before
+    assert databases.content(site.database("desk")) == before
     assert manage("migrateapps").returncode == 0
-    after = site.database("desk").read_bytes()
+    after = databases.content(site.database("desk"))
     ran = manage("migrateapps", "--check")
     assert (ran.returncode, ran.stdout, ran.stderr) == (0, "", "")
-    assert site.database("desk").read_bytes() == after
+    assert databases.content(site.database("desk")) == after
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-48", "APP-50")
 def test_an_undeclared_app_that_depends_on_a_hosted_app_is_refused(
     site: Site,
@@ -2008,8 +2014,8 @@ def test_an_undeclared_app_that_depends_on_a_hosted_app_is_refused(
         "(neolith.E013) app borrower: migration 0001_initial depends on desk"
         in ran.stderr
     )
-    assert not site.database("desk").exists()
-    assert not site.database("default").exists()
+    assert not site.touched("desk")
+    assert not site.touched("default")
     # The check names the refusal too, beside what Boot would refuse.
     ran = manage("migrateapps", "--check")
     assert ran.returncode == 1
@@ -2017,9 +2023,10 @@ def test_an_undeclared_app_that_depends_on_a_hosted_app_is_refused(
         "(neolith.E013) app borrower: migration 0001_initial depends on desk"
         in ran.stderr.splitlines()
     ), ran.stderr
-    assert not site.database("desk").exists()
+    assert not site.touched("desk")
 
 
+@pytest.mark.data_path
 @pytest.mark.spec("APP-49")
 def test_a_failure_names_what_django_applied_as_a_dependency(site: Site) -> None:
     """Django's ``migrate <label>`` applies the migrations a label's depend
@@ -2042,6 +2049,7 @@ def test_a_failure_names_what_django_applied_as_a_dependency(site: Site) -> None
     ], ran.stderr
 
 
+@pytest.mark.data_path
 def test_on_a_real_default_the_step_migrates_undeclared_apps_there(
     site: Site,
 ) -> None:
@@ -2060,9 +2068,8 @@ def test_on_a_real_default_the_step_migrates_undeclared_apps_there(
     assert "Migrating app desk on database desk" in ran.stdout
     assert "Migrating app contenttypes on database default" in ran.stdout
     assert "Skipping app humanize: it has no migrations" in ran.stdout
-    connection = sqlite3.connect(site.database("default"))
-    apps = {row[0] for row in connection.execute("SELECT app FROM django_migrations")}
-    connection.close()
+    recorded = "SELECT app FROM django_migrations"
+    apps = {app for (app,) in databases.rows(site.database("default"), recorded)}
     assert apps == {"contenttypes"}
     assert manage("migrateapps", "--check").returncode == 0
 

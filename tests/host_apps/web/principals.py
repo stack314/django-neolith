@@ -9,9 +9,13 @@ from collections.abc import AsyncIterator, Iterator
 from asgiref.sync import sync_to_async
 from django.contrib.auth import alogin, alogout, get_user_model, login, logout
 from django.http import HttpRequest, HttpResponse, StreamingHttpResponse
+from django.template.response import TemplateResponse
+from django.utils.decorators import method_decorator
+from django.views import View
 from django.views.decorators.cache import cache_page
 from django.views.decorators.vary import vary_on_headers
 
+from neolith.principals import vary_on_principal
 from tests import request_site as site
 
 # How many times each view below ran, by name.
@@ -110,9 +114,100 @@ def cached(request: HttpRequest) -> HttpResponse:
 @cache_page(60)
 @vary_on_headers("Authorization", "Cookie")
 def page_cached(request: HttpRequest) -> HttpResponse:
-    """A page ``cache_page`` stores at the view, varied on the Django-user
-    backend's inputs as the host notes say (docs/django-host.md)."""
+    """A page ``cache_page`` stores at the view, varied by hand on the
+    Django-user backend's inputs, as the 0.1 host notes said."""
     _ran("page_cached")
+    return HttpResponse(site.whom())
+
+
+@cache_page(60)
+@vary_on_principal
+def vary_page(request: HttpRequest) -> HttpResponse:
+    """A page ``cache_page`` stores at the view, with the host's names."""
+    _ran("vary_page")
+    return HttpResponse(site.whom())
+
+
+@cache_page(60)
+@vary_on_principal
+async def avary_page(request: HttpRequest) -> HttpResponse:
+    _ran("avary_page")
+    return HttpResponse(await sync_to_async(site.whom)())
+
+
+@method_decorator([cache_page(60), vary_on_principal], name="dispatch")
+class VaryPage(View):
+    """``vary_page`` as a class, decorated on its ``dispatch``."""
+
+    def get(self, request: HttpRequest) -> HttpResponse:
+        _ran("VaryPage")
+        return HttpResponse(site.whom())
+
+
+class AVaryPage(View):
+    """``avary_page`` as a class, decorated on its handler."""
+
+    @method_decorator([cache_page(60), vary_on_principal])
+    async def get(self, request: HttpRequest) -> HttpResponse:
+        _ran("AVaryPage")
+        return HttpResponse(await sync_to_async(site.whom)())
+
+
+class _Whom:
+    """A template whose rendering makes the call."""
+
+    def render(self, context: object, request: HttpRequest) -> str:
+        return site.whom()
+
+
+@cache_page(60)
+@vary_on_principal
+def vary_template(request: HttpRequest) -> TemplateResponse:
+    """The root's first call is made after the view has returned."""
+    _ran("vary_template")
+    return TemplateResponse(request, _Whom())  # type: ignore[arg-type]
+
+
+@cache_page(60)
+@vary_on_principal
+async def avary_template(request: HttpRequest) -> TemplateResponse:
+    _ran("avary_template")
+    return TemplateResponse(request, _Whom())  # type: ignore[arg-type]
+
+
+@vary_on_principal
+def vary_quiet(request: HttpRequest, word: str) -> HttpResponse:
+    """Asks for the names, makes no call, and shows its URL's argument."""
+    return HttpResponse(word)
+
+
+@vary_on_principal
+async def avary_quiet(request: HttpRequest, word: str) -> HttpResponse:
+    return HttpResponse(word)
+
+
+@cache_page(60)
+def bare_page(request: HttpRequest) -> HttpResponse:
+    """A cached page whose author asked for nothing."""
+    _ran("bare_page")
+    return HttpResponse(site.whom())
+
+
+@vary_on_principal
+@cache_page(60)
+def vary_outside(request: HttpRequest) -> HttpResponse:
+    """The wrong order: the names come after ``cache_page`` has stored."""
+    _ran("vary_outside")
+    return HttpResponse(site.whom())
+
+
+@cache_page(60)
+@vary_on_principal
+def vary_login(request: HttpRequest) -> HttpResponse:
+    """Logs the user ``first`` in, then calls as that user."""
+    _ran("vary_login")
+    user = get_user_model().objects.get(username="first")
+    login(request, user, backend="django.contrib.auth.backends.ModelBackend")
     return HttpResponse(site.whom())
 
 

@@ -89,6 +89,11 @@ jobs:
 
   test:
     # ADR 0012: the floor and the newest supported pair, on x86-64 and arm64.
+    # Beside them, one leg on one architecture for the Django release between
+    # the two, on the newest Python that release supports.
+    # The floor pair also installs the oldest Pydantic that pyproject.toml
+    # admits; the other legs install the newest. The version is not part of the
+    # name, since the release branch requires the floor's checks by name.
     name: Python ${{ matrix.python }}, Django ${{ matrix.django }}, ${{ matrix.arch }}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 15
@@ -103,9 +108,14 @@ jobs:
           - pair: floor
             python: "3.12"
             django: "5.2"
+            pydantic: "==2.12.0"
           - pair: newest
             python: "3.15"
             django: "6.1"
+          - pair: between
+            arch: x86-64
+            python: "3.14"
+            django: "6.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -116,14 +126,18 @@ jobs:
       - name: Install the built package, not the source tree
         run: |
           python -m pip install --upgrade pip
-          python -m pip install . --group test "Django~=${{ matrix.django }}.0"
+          python -m pip install . --group test "Django~=${{ matrix.django }}.0" "pydantic${{ matrix.pydantic }}"
+      # ADR 0043: a worker for each processor, each running whole files. A
+      # worker that dies is not replaced.
       - name: Test (deprecation warnings are errors)
-        run: python -m pytest --spec-report=spec-report.json
+        run: >-
+          python -m pytest -n auto --dist loadfile --max-worker-restart=0
+          --spec-report=spec-report.json
       # ADR 0018: requirement IDs in spec/, and coverage from the tests that
       # passed in this run. Coverage is enforced per document, as listed in
       # tests/spec_trace.toml.
       # ADR 0032 Decision 9: the same command writes this leg's conformance
-      # run, which the release runbook attaches to the GitHub release.
+      # run, which the release procedure attaches to the GitHub release.
       - name: Spec trace
         run: >-
           python scripts/spec_trace.py --report spec-report.json
@@ -133,3 +147,44 @@ jobs:
           name: conformance-run-${{ matrix.python }}-django${{ matrix.django }}-${{ matrix.arch }}
           path: conformance-run-${{ matrix.python }}-django${{ matrix.django }}-${{ matrix.arch }}.json
           if-no-files-found: error
+
+  postgres:
+    # The tests marked data_path (one alias per app, the router, the migrate
+    # step, Boot's checks and the example) on a database server. Every other
+    # job runs them, and the rest of the suite, on SQLite. This job writes no
+    # conformance run and no spec trace: it runs a part of the suite only.
+    name: Data path on PostgreSQL
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    services:
+      postgres:
+        # postgres:17, the multi-platform image.
+        image: postgres@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
+        env:
+          # No password: the server lives as long as this job, on its runner.
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready --username postgres --host 127.0.0.1"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+      - name: Install the built package, not the source tree
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install . --group test --group postgres "Django~=6.1.0"
+      - name: Test the data path (deprecation warnings are errors)
+        env:
+          NEOLITH_TEST_DATABASE: postgresql
+          NEOLITH_TEST_SERVER: 127.0.0.1:5432
+        run: python -m pytest -m data_path

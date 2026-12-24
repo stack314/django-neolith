@@ -53,6 +53,7 @@ from neolith._context import Sent
 from neolith._contracts import Action
 from neolith._crossing import Receiver
 from neolith._http_transport import HTTPTransport, origin_problem, over_http
+from tests import loopback
 from tests.declaration_contracts import Level, Sku
 from tests.http_peer import Provider, Script, read_request
 from tests.small_stack import on_a_small_stack
@@ -417,9 +418,7 @@ def _head(request: bytes) -> list[str]:
 def test_the_request_carries_each_field_in_its_one_form_and_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    clock = _Clock()
-    monkeypatch.setattr(_context, "now", clock)
-    monkeypatch.setattr(_http, "_now", clock)
+    _held(monkeypatch)
     provider = Recorded(_response(200, b'{"n":1}'))
     fields = _context.root_fields("shop", requires=("desk.v1",), principal=ALICE)
     with (
@@ -502,9 +501,7 @@ def test_a_call_with_no_principal_deadline_or_tracestate_sends_no_field_for_it()
 def test_the_budget_is_read_once_a_connection_is_ready(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    clock = _Clock()
-    monkeypatch.setattr(_context, "now", clock)
-    monkeypatch.setattr(_http, "_now", clock)
+    clock = _held(monkeypatch)
     provider = Recorded(_response(200, b'{"n":1}'))
     with _desk(provider.script) as (connector, peer), _root():
         opener = peer.open
@@ -524,9 +521,7 @@ def test_the_budget_is_read_once_a_connection_is_ready(
 def test_a_budget_under_1_ms_once_connected_fails_with_timeout_unsent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    clock = _Clock()
-    monkeypatch.setattr(_context, "now", clock)
-    monkeypatch.setattr(_http, "_now", clock)
+    clock = _held(monkeypatch)
     provider = Recorded(_response(200, b'{"n":1}'))
     minted: list[str] = []
     real = _caller.Callers.mint
@@ -591,6 +586,20 @@ class _Clock:
         return self.time
 
 
+def _held(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    """The clock deadlines and budgets are read from, held by the test.
+
+    The HTTP client's own clock stands ten seconds before it. The client gives
+    its sockets the time left on that clock, and a socket waits in real time:
+    on one clock, a call with 1 ms left would have 1 ms for its answer, which
+    a busy machine does not keep.
+    """
+    clock = _Clock()
+    monkeypatch.setattr(_context, "now", clock)
+    monkeypatch.setattr(_http, "_now", lambda: clock() - 10)
+    return clock
+
+
 # HTTP-18: refused before anything is sent.
 
 
@@ -647,7 +656,15 @@ def test_a_call_from_an_app_with_no_signing_key_is_refused_unsent() -> None:
 
 
 @pytest.mark.spec("TRN-3", "TRN-4", "TRN-64")
-def test_a_provider_that_holds_the_call_past_its_deadline_gives_timeout() -> None:
+def test_a_provider_that_holds_the_call_past_its_deadline_gives_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Held still, so the call's time is its wait for the answer, not the way
+    # there; the client's wait is real, 0.2 seconds of it.
+    clock = _Clock()
+    monkeypatch.setattr(_context, "now", clock)
+    monkeypatch.setattr(_http, "_now", clock)
+
     def hold(sock: socket.socket) -> None:
         read_request(sock)
         sock.recv(1)  # until the client closes its end
@@ -670,25 +687,22 @@ def test_a_provider_that_holds_the_call_past_its_deadline_gives_timeout() -> Non
 def test_an_unreachable_provider_gives_unavailable_logged_once(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    # A port that was just free on the loopback address: nothing listens.
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    origin = f"http://127.0.0.1:{port}"
-    pools = _http.Pools()
-    transport = HTTPTransport(
-        Desk, pools.pool(_http.Origin.parse(origin)), _callers("shop")
-    )
-    connector: Any = Connector(Desk, transport)
-    try:
-        with (
-            _root(),
-            caplog.at_level(logging.WARNING, "neolith"),
-            pytest.raises(ContractError) as raised,
-        ):
-            connector.ask(Ask(), timeout=5)
-    finally:
-        pools.close()
+    with loopback.refusing() as port:
+        origin = f"http://127.0.0.1:{port}"
+        pools = _http.Pools()
+        transport = HTTPTransport(
+            Desk, pools.pool(_http.Origin.parse(origin)), _callers("shop")
+        )
+        connector: Any = Connector(Desk, transport)
+        try:
+            with (
+                _root(),
+                caplog.at_level(logging.WARNING, "neolith"),
+                pytest.raises(ContractError) as raised,
+            ):
+                connector.ask(Ask(), timeout=5)
+        finally:
+            pools.close()
     assert raised.value.kind == "unavailable"
     assert raised.value.message.startswith(
         f"the provider at {origin} could not be reached"
@@ -820,10 +834,8 @@ def test_a_budget_is_the_most_milliseconds_that_do_not_pass_the_deadline(
 def test_both_ways_of_giving_a_deadline_agree_on_the_last_millisecond(
     monkeypatch: pytest.MonkeyPatch, clock_at: float, by: str
 ) -> None:
-    clock = _Clock()
+    clock = _held(monkeypatch)
     clock.time = clock_at
-    monkeypatch.setattr(_context, "now", clock)
-    monkeypatch.setattr(_http, "_now", clock)
     for timeout, sent in ((0.00099998, False), (0.001, True), (0.0015, True)):
         root = timeout if by == "scope" else None
         own = timeout if by == "own" else None

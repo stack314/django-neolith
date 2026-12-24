@@ -223,10 +223,13 @@ def test_output_held_open_past_the_host_fails_the_end_and_close_returns(
     tiny: tuple[Path, dict[str, str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root, env = tiny
-    monkeypatch.setattr(serving, "BOUND", 2.0)
     host = serving.Host(["tiny"], settings="held_host", cwd=root, env=env)
     held = Path(env["TINY_DATA"]) / "held.pid"
     try:
+        # The short bound is for the output, not for the host's start, which
+        # takes as long as the machine is busy.
+        host.wait_for("this host leaves its output open")
+        monkeypatch.setattr(serving, "BOUND", 2.0)
         with pytest.raises(pytest.fail.Exception) as failed:
             host.ended()
         assert "still open" in str(failed.value)

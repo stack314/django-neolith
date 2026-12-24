@@ -8,7 +8,8 @@ code it wraps can be put anywhere in a stack without changing the answer.
 Everything is read with ``vars()`` and ``type()``, never through the
 author's attribute hooks. *Hosted* code is code in an installed app that
 has a declaration; Django's own code is never an app's code, though its
-contrib packages are installed apps.
+contrib packages are installed apps, and neither is neolith's own, though
+neolith is an installed app (ADR 0042 Decision 3).
 
 - A bound method and an exact ``functools.partial`` run no code of their
   own: each is the code of its function.
@@ -18,16 +19,16 @@ contrib packages are installed apps.
   the function ``View.as_view`` builds, and ``model_admin`` only on the
   function Django's admin builds for a ``ModelAdmin`` view.
 - A function whose code is an app's (in an installed app other than
-  Django's own) serves as what its ``__wrapped__`` serves as, when that is
-  a hosted app; otherwise as its own app. So an app's wrapper follows a
-  link into hosted code, past any wrapper that is the code it wraps, and is
-  its own app's code over anything else.
-- A function whose code is no app's (Django's, or the project's) only
-  wraps. The function ``as_view`` builds serves as its ``view_class``'s
-  app; the admin's view function as ``admin_code`` decides; any other
-  serves as what its ``__wrapped__`` serves as, or, with none, as the app
-  its module is in (a view of a contrib app, such as ``flatpage``), or as
-  no app.
+  Django's own and neolith) serves as what its ``__wrapped__`` serves as,
+  when that is a hosted app; otherwise as its own app. So an app's wrapper
+  follows a link into hosted code, past any wrapper that is the code it
+  wraps, and is its own app's code over anything else.
+- A function whose code is no app's (Django's, neolith's, or the project's)
+  only wraps, as the wrapper ``vary_on_principal`` makes does. The function
+  ``as_view`` builds serves as its ``view_class``'s app; the admin's view
+  function as ``admin_code`` decides; any other serves as what its
+  ``__wrapped__`` serves as, or, with none, as the app its module is in (a
+  view of a contrib app, such as ``flatpage``), or as no app.
 - A class is its own module's code, and any other callable its type's.
 - A view Django's admin wraps carries its ``ModelAdmin``. It serves as the
   app of the most derived class in its MRO defined in a hosted app or in
@@ -116,12 +117,19 @@ def _django(module: object) -> bool:
     return type(module) is str and (module == "django" or module.startswith("django."))
 
 
+def _neolith(module: object) -> bool:
+    """Whether ``module`` is the library's own."""
+    return type(module) is str and (
+        module == "neolith" or module.startswith("neolith.")
+    )
+
+
 def _app_code(function: types.FunctionType) -> bool:
     """Whether the function's own code is an app's: in an installed app
-    other than Django's own.
+    other than Django's own and neolith.
     """
     own = _globals_name(function)
-    return not _django(own) and _config(own) is not None
+    return not _django(own) and not _neolith(own) and _config(own) is not None
 
 
 def _sets(function: types.FunctionType, where: tuple[str, str]) -> bool:

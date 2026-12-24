@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from neolith import _context, testing
+from neolith import _context, _http, testing
 
 
 @pytest.fixture(autouse=True, scope="session")
@@ -18,6 +18,30 @@ def _booted() -> None:
     builds each test database itself (ADR 0022 Decision 7).
     """
     testing.boot()
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _collected_before_the_end() -> Iterator[None]:
+    """What the last tests left in reference cycles is collected while a test
+    can still fail for it. pytest collects once more after the session, and an
+    error there fails a serial run, but a worker of a parallel run has reported
+    its result by then (ADR 0043).
+    """
+    yield
+    gc.collect()
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _a_kept_connection_outlasts_a_slow_test() -> Iterator[None]:
+    """The HTTP client reuses a connection idle for a second or less. A test
+    whose second call must find the first one's connection would fail when a
+    busy machine takes longer than that between the two (T3), so here it is
+    kept for a minute. The tests of the expiry read the constant and hold the
+    clock still.
+    """
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(_http, "IDLE_EXPIRY", 60.0)
+        yield
 
 
 @pytest.fixture(autouse=True)
