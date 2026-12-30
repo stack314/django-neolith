@@ -533,6 +533,88 @@ def test_a_migration_cannot_import_a_module_that_waits_for_the_build(
     assert same == [True]
 
 
+_RUN_AGAIN = """\
+import runpy, sys
+if "neolith.wsgi" in sys.modules:
+    try:
+        runpy.run_module("neolith.wsgi")
+    except Exception:
+        pass
+"""
+
+
+@pytest.mark.spec("APP-1", "APP-16")
+@pytest.mark.parametrize("where", ["ready", "migration"])
+def test_a_module_run_again_in_its_build_still_refuses_a_migration(
+    site: Site, where: str
+) -> None:
+    """The second run is refused and caught; the first still builds."""
+    late = migrating(site, _IMPORTS["import"].format(hit="wsgi"))
+    again = app(
+        site,
+        "again",
+        f"""\
+        resources = ("database",)
+        default_auto_field = "django.db.models.AutoField"
+        def ready(self):
+            exec({_RUN_AGAIN if where == "ready" else ""!r})
+        """,
+    )
+    package = site.root / again / "migrations"
+    package.mkdir()
+    (package / "__init__.py").write_text(
+        _RUN_AGAIN if where == "migration" else "", encoding="utf-8"
+    )
+    site.deployer({"DATABASES": site.databases("desk", "again", "late")})
+    [(name, text)] = run(
+        site, "show(said(load('wsgi')))", apps=f"{DESK},{again},{late}"
+    )
+    assert name == "ImproperlyConfigured"
+    assert _LATE in text.splitlines()
+
+
+@pytest.mark.spec("APP-1", "APP-16")
+def test_a_refusal_met_as_a_connection_is_made_names_its_database(site: Site) -> None:
+    """Boot judges the state of SQLite aliases alone, so the first code of
+    another backend that it runs is the making of Django's connection."""
+    late = migrating(site, "")
+    entry = {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": str(site.root / "late.db"),
+    }
+    site.deployer({"DATABASES": {**site.databases("desk"), "late": entry}})
+    assert site.migrate(DESK, late).returncode == 0
+    (site.root / "other").mkdir()
+    (site.root / "other" / "__init__.py").write_text("", encoding="utf-8")
+    (site.root / "other" / "base.py").write_text(
+        textwrap.dedent(
+            """\
+            from django.db.backends.sqlite3 import base
+
+            class DatabaseWrapper(base.DatabaseWrapper):
+                vendor = "other"
+
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    try:
+                        import neolith.wsgi
+                    except Exception:
+                        pass
+            """
+        ),
+        encoding="utf-8",
+    )
+    entry["ENGINE"] = "other"
+    site.deployer({"DATABASES": {**site.databases("desk"), "late": entry}})
+    [(name, text)] = run(site, "show(said(load('wsgi')))", apps=f"{DESK},{late}")
+    assert name == "ImproperlyConfigured"
+    assert text.splitlines() == [
+        "host: the host cannot boot:",
+        "(neolith.E012) app late: database late cannot be read: "
+        f"ImproperlyConfigured: {_CONFIGURED}",
+    ]
+
+
 def listening(site: Site, own: bool, line: str) -> str:
     """Write an app that runs ``line`` when a connection to ``desk`` opens:
     Boot's own to it, or Django's."""
@@ -651,6 +733,42 @@ if found := sys.modules.get("neolith.{kind}"):
     )
     assert handler == _HANDLERS[kind]
     assert words.startswith(f"partially initialized module 'neolith.{kind}' ")
+
+
+@pytest.mark.spec("APP-38")
+@pytest.mark.parametrize(
+    "made",
+    [
+        "importlib.util.module_from_spec(importlib.util.find_spec('neolith.wsgi'))",
+        "type(sys)('neolith.wsgi')",
+    ],
+    ids=["from its spec", "from its path"],
+)
+def test_a_server_module_that_no_import_runs_can_be_imported_by_a_migration(
+    site: Site, made: str
+) -> None:
+    """A server that runs the module's file itself holds no import lock of it,
+    so an import of it finds it in ``sys.modules`` and does not wait."""
+    late = migrating(
+        site,
+        "import sys\n[m.__spec__ for m in [*sys.modules.values()] if hasattr(m, "
+        "'__spec__')]\nif 'neolith.wsgi' in sys.modules:\n    import neolith.wsgi\n",
+    )
+    site.deployer({"DATABASES": site.databases("desk", "late")})
+    assert site.migrate(DESK, late).returncode == 0
+    shown = run(
+        site,
+        f"""
+        import importlib.util
+        path = importlib.util.find_spec("neolith.wsgi").origin
+        module = sys.modules["neolith.wsgi"] = {made}
+        with open(path) as file:
+            exec(compile(file.read(), path, "exec"), module.__dict__)
+        show(said(module.application), type(module) is type(sys))
+        """,
+        apps=f"{DESK},{late}",
+    )
+    assert shown == ["WSGIHandler", True]
 
 
 @pytest.mark.spec("APP-38")
@@ -804,6 +922,34 @@ def test_the_deployer_s_module_may_replace_sqlite3(
         """,
     )
     assert shown == [_HANDLERS[kind], early, False]
+
+
+@pytest.mark.spec("APP-38")
+def test_boot_calls_the_backend_s_connect_once_for_a_connection(site: Site) -> None:
+    """A deployer who wraps it, such as in a lock, is not called back from it."""
+    entry = {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": str(site.root / "desk.db"),
+    }
+    site.deployer(
+        {"DATABASES": {"desk": entry}},
+        below="""
+        import sqlite3.dbapi2
+        opens, connect = [], sqlite3.dbapi2.connect
+
+        def once(*args, **kwargs):
+            assert not opens
+            opens.append(1)
+            try:
+                return connect(*args, **kwargs)
+            finally:
+                opens.clear()
+
+        sqlite3.dbapi2.connect = once
+        """,
+    )
+    assert site.migrate().returncode == 0
+    assert run(site, "show(said(load('wsgi')))") == ["WSGIHandler"]
 
 
 @pytest.mark.spec("APP-38")

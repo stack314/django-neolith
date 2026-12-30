@@ -534,10 +534,8 @@ class _Loader(MigrationLoader):
     def load_disk(self) -> None:
         try:
             super().load_disk()
-        except Exception:
+        finally:
             self._judge()
-            raise
-        self._judge()
 
     def _judge(self) -> None:
         """Raise the kept refusal of a server module, if the migrations of the
@@ -714,6 +712,8 @@ def _recorded(
         return []
     connection = connections[alias]
     try:
+        # Making the connection may have run a backend's code.
+        _raise_kept()
         loader = _Loader(connection, broken)
         rows = MigrationRecorder(connection).applied_migrations()
         _raise_kept()
@@ -825,16 +825,16 @@ def _opened_by(wrapper: Any) -> list[Any]:  # noqa: ANN401
     """Note every SQLite connection ``wrapper`` opens. Django's SQLite
     backend opens one, then runs its PRAGMAs on it, and drops it unclosed
     when one fails (a file that is not a database), before the wrapper holds
-    it; the list is how Boot reaches it. The connection comes from the module
-    the backend itself uses, which a deployer may have put in the place of
-    ``sqlite3``.
+    it; the list is how Boot reaches it. The class of the connection is the one
+    ``connect()`` takes when it is given none, from the module the backend
+    itself uses: a deployer may have put another in the place of ``sqlite3``.
     """
     opened: list[Any] = []
     params = wrapper.get_connection_params
 
     def get_connection_params() -> dict[str, Any]:
         found: dict[str, Any] = params()
-        own = found.get("factory") or wrapper.Database.connect
+        own = found.get("factory") or wrapper.Database.Connection
 
         def factory(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
             kwargs.pop("factory", None)  # connect() hands its factory on

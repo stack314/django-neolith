@@ -89,25 +89,28 @@ class _Building(ModuleType):
 
     def __getattribute__(self, name: str) -> Any:  # noqa: ANN401
         found = super().__getattribute__(name)
-        if name == "__spec__" and _reading.here():
+        if name == "__spec__" and type(found) is ModuleSpec and _reading.here():
             return _Asked(found)
         return found
 
 
 class _Asked(ModuleSpec):
     """``spec`` for the thread that reads the schema: the same attributes, with
-    ``_initializing`` refused. Python 3.12 drops that refusal in an ``import``
+    ``_initializing`` refused while it says that the import runs. A server
+    module that something other than an import runs never says so, and an import
+    of it does not wait. Python 3.12 drops the refusal in an ``import``
     statement and goes on without waiting; Boot reports it all the same
     (``_reading.keep``).
     """
 
     def __init__(self, spec: ModuleSpec) -> None:
-        self.__dict__ = spec.__dict__
+        self.__dict__ = spec.__dict__  # safe read: a spec of Python's own class
 
     def __getattribute__(self, name: str) -> Any:  # noqa: ANN401
-        if name == "_initializing":
+        found = super().__getattribute__(name)
+        if name == "_initializing" and found:
             _refuse_reader()
-        return super().__getattribute__(name)
+        return found
 
 
 def building(name: str) -> None:
@@ -135,34 +138,38 @@ def application[Handler](name: str, handler: Callable[[], Handler]) -> Handler:
         BaseException: Any other error that ended the build. It and a
             build's refusal are raised again by every later call.
     """
-    try:
-        _refuse_reader()
-        return _application(handler)
-    finally:
-        _reclass(name, _Building, ModuleType)
+    _refuse_reader()
+    with _LOCK:
+        # Code of the host that is being built may run a server module again;
+        # the module whose import builds the host still refuses the reader.
+        nested = _builds
+        try:
+            return _application(handler)
+        finally:
+            if not nested:
+                _reclass(name, _Building, ModuleType)
 
 
 def _application[Handler](handler: Callable[[], Handler]) -> Handler:
     global _builds, _failed, _hosted
-    with _LOCK:
-        if _failed is not None:
-            raise _failed
-        _refuse_nested()
-        named = _named()
-        _refuse_configured(named)
-        _builds = True
-        try:
-            if _hosted is None:
-                apps, module = named
-                set_up(module, apps.split(","), serving=True)
-            built = handler()
-        except BaseException as error:
-            _failed = error
-            raise
-        finally:
-            _builds = False
-        _hosted = named
-        return built
+    if _failed is not None:
+        raise _failed
+    _refuse_nested()
+    named = _named()
+    _refuse_configured(named)
+    _builds = True
+    try:
+        if _hosted is None:
+            apps, module = named
+            set_up(module, apps.split(","), serving=True)
+        built = handler()
+    except BaseException as error:
+        _failed = error
+        raise
+    finally:
+        _builds = False
+    _hosted = named
+    return built
 
 
 def _refuse_reader() -> None:
