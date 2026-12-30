@@ -450,6 +450,12 @@ _IMPORTS = {
     "from": "from neolith.{hit} import application\n",
     "caught": "try:\n    import neolith.{hit}\nexcept Exception:\n    pass\n",
 }
+# The same for a receiver, which may also raise an error of its own.
+_RECEIVES = {
+    "caught": _IMPORTS["caught"],
+    "turned": "try:\n    from neolith.{hit} import application\n"
+    "except Exception:\n    raise ValueError from None\n",
+}
 
 
 def migrating(site: Site, line: str) -> str:
@@ -534,12 +540,14 @@ def test_a_migration_cannot_import_a_module_that_waits_for_the_build(
 
 
 _RUN_AGAIN = """\
-import runpy, sys
+import builtins, runpy, sys, warnings
 if "neolith.wsgi" in sys.modules:
-    try:
-        runpy.run_module("neolith.wsgi")
-    except Exception:
-        pass
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # it is in sys.modules already
+        try:
+            runpy.run_module("neolith.wsgi")
+        except Exception as error:
+            builtins.again = str(error)
 """
 
 
@@ -566,11 +574,17 @@ def test_a_module_run_again_in_its_build_still_refuses_a_migration(
         _RUN_AGAIN if where == "migration" else "", encoding="utf-8"
     )
     site.deployer({"DATABASES": site.databases("desk", "again", "late")})
-    [(name, text)] = run(
-        site, "show(said(load('wsgi')))", apps=f"{DESK},{again},{late}"
+    [(name, text), again] = run(
+        site,
+        """
+        import builtins
+        show(said(load("wsgi")), builtins.again)
+        """,
+        apps=f"{DESK},{again},{late}",
     )
     assert name == "ImproperlyConfigured"
     assert _LATE in text.splitlines()
+    assert again == _CONFIGURED
 
 
 @pytest.mark.spec("APP-1", "APP-16")
@@ -638,7 +652,7 @@ def listening(site: Site, own: bool, line: str) -> str:
 @pytest.mark.spec("APP-1", "APP-16")
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("hit", KINDS)
-@pytest.mark.parametrize("form", ["import", "caught"])
+@pytest.mark.parametrize("form", _RECEIVES)
 @pytest.mark.parametrize(
     ("own", "where"),
     [(True, "database desk"), (False, "app desk: database desk")],
@@ -654,7 +668,7 @@ def test_other_code_boot_runs_as_it_reads_a_schema_is_refused_too(
     late = migrating(site, "")
     site.deployer({"DATABASES": site.databases("desk", "late")})
     assert site.migrate(DESK, late).returncode == 0
-    listens = listening(site, own, _IMPORTS[form].format(hit=hit))
+    listens = listening(site, own, _RECEIVES[form].format(hit=hit))
     with (site.root / "deployer.py").open("a", encoding="utf-8") as module:
         module.write("ROOT_URLCONF = 'missing'\n")
     script = _AGAIN.format(kind=kind, other=_OTHER[kind])
@@ -751,8 +765,8 @@ def test_a_server_module_that_no_import_runs_can_be_imported_by_a_migration(
     so an import of it finds it in ``sys.modules`` and does not wait."""
     late = migrating(
         site,
-        "import sys\n[m.__spec__ for m in [*sys.modules.values()] if hasattr(m, "
-        "'__spec__')]\nif 'neolith.wsgi' in sys.modules:\n    import neolith.wsgi\n",
+        "import sys\nif 'neolith.wsgi' in sys.modules:\n    import neolith.wsgi\n"
+        "    sys.modules['neolith.wsgi'].__spec__\n",
     )
     site.deployer({"DATABASES": site.databases("desk", "late")})
     assert site.migrate(DESK, late).returncode == 0
