@@ -19,11 +19,14 @@ both be imported in it, with the same two values, and a build that failed is
 raised again by every later import of either (ADR 0041 Decision 2).
 """
 
-from django.core.handlers.asgi import ASGIHandler
-
 from neolith import _entry
+
+# First: an import of this module that waits already cannot be refused.
+_entry.building(__name__)
+
+from django.core.handlers.asgi import ASGIHandler  # noqa: E402
 
 __all__ = ["application"]
 
 #: Django's own ``ASGIHandler`` for the host.
-application: ASGIHandler = _entry.application(ASGIHandler)
+application: ASGIHandler = _entry.application(__name__, ASGIHandler)
