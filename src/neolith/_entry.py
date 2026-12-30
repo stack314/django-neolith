@@ -22,6 +22,13 @@ a refusal or any other error, is kept: Django's settings may be configured
 and its apps half loaded by then, so a second build would hide the first
 failure behind another.
 
+Boot reads the schema on a thread of its own, which the importing thread
+waits for while it holds the lock below and Python's lock of the module it
+imports. An import of a server module on the reading thread, such as by a
+migration, would wait for either for good, so it is refused before it waits:
+``application`` judges it before it takes the lock, and a server module that
+is still being imported refuses it itself (``_Building``).
+
 The server modules leave ``sys.path`` and the host's log as they find them.
 
 State the module owns (CONTRIBUTING K6): the host the server modules built in
@@ -32,17 +39,19 @@ that build, behind one lock.
 import importlib
 import os
 import re
+import sys
 import threading
 from collections.abc import Callable, Sequence
+from types import ModuleType
 from typing import Any, Final
 
 import django
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 
-from neolith import _configure, _naming, host
+from neolith import _boot, _configure, _naming, host
 
-__all__ = ["application", "configure", "set_up"]
+__all__ = ["application", "building", "configure", "set_up"]
 
 _DJANGO: Final = "DJANGO_SETTINGS_MODULE"
 _UNSET: Final = "neolith._unset"
@@ -60,10 +69,45 @@ _hosted: tuple[str, str] | None = None
 _failed: BaseException | None = None
 
 
-def application[Handler](handler: Callable[[], Handler]) -> Handler:
-    """Build ``handler`` for the host that ``NEOLITH_APPS`` and
-    ``NEOLITH_SETTINGS`` name, building that host first when no earlier
-    import of a server module in this process did.
+class _Building(ModuleType):
+    """A server module while its import runs.
+
+    A second import of it waits for Python's lock of the module, which the
+    importing thread holds until its host has booted. Python reads the
+    module's ``__spec__`` first, which says whether the import still runs, so
+    the thread that reads the schema is refused at that read. Python 3.12
+    drops that refusal in an ``import`` statement and goes on without waiting;
+    Boot reports it all the same (``_boot.keep_refusal``). Every other thread
+    waits, as for any module.
+    """
+
+    def __getattribute__(self, name: str) -> Any:  # noqa: ANN401
+        if name == "__spec__":
+            _refuse_reader()
+        return super().__getattribute__(name)
+
+
+def building(name: str) -> None:
+    """Make the server module ``name`` refuse the thread that reads the schema
+    until ``application`` has ended. The module calls this before anything else
+    it does: an import that waits already cannot be refused.
+    """
+    _reclass(name, ModuleType, _Building)
+
+
+def _reclass(name: str, was: type[ModuleType], to: type[ModuleType]) -> None:
+    """Python lets a module's class be set to a subclass of its own; a module of
+    another class, such as one that is imported lazily, is left as it is.
+    """
+    module = sys.modules.get(name)
+    if type(module) is was:
+        module.__class__ = to
+
+
+def application[Handler](name: str, handler: Callable[[], Handler]) -> Handler:
+    """Build ``handler``, for the server module ``name``, for the host that
+    ``NEOLITH_APPS`` and ``NEOLITH_SETTINGS`` name, building that host first
+    when no earlier import of a server module in this process did.
 
     Raises:
         ImproperlyConfigured: The environment or Django's settings are
@@ -71,6 +115,14 @@ def application[Handler](handler: Callable[[], Handler]) -> Handler:
         BaseException: Any other error that ended the build. It and a
             build's refusal are raised again by every later call.
     """
+    try:
+        _refuse_reader()
+        return _application(handler)
+    finally:
+        _reclass(name, _Building, ModuleType)
+
+
+def _application[Handler](handler: Callable[[], Handler]) -> Handler:
     global _failed, _hosted
     with _LOCK:
         if _failed is not None:
@@ -88,6 +140,21 @@ def application[Handler](handler: Callable[[], Handler]) -> Handler:
             raise
         _hosted = named
         return built
+
+
+def _refuse_reader() -> None:
+    """Refuse an import on the thread that reads the schema, before it waits for
+    the thread that waits for it. Settings exist by then, so the rows for the
+    variables and for configured settings judge it; no lock is needed, since no
+    host is hosted before its Boot has ended.
+    """
+    if not _boot.reads_schema():
+        return
+    try:
+        _refuse_configured(_named())
+    except ImproperlyConfigured as error:
+        _boot.keep_refusal(error)
+        raise
 
 
 def _refuse_nested() -> None:

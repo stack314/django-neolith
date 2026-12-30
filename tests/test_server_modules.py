@@ -444,6 +444,123 @@ def test_a_module_read_before_settings_exist_cannot_import_a_server_module(
     assert same == [True] * 6
 
 
+# What a migration that imports a server module does with it.
+_IMPORTS = {
+    "import": "import neolith.{hit}\n",
+    "from": "from neolith.{hit} import application\n",
+    "caught": "try:\n    import neolith.{hit}\nexcept Exception:\n    pass\n",
+}
+
+
+def migrating(site: Site, line: str) -> str:
+    """Write an app with a database whose one migration starts with ``line``."""
+    name = app(
+        site,
+        "late",
+        """\
+        resources = ("database",)
+        default_auto_field = "django.db.models.AutoField"
+        """,
+    )
+    package = site.root / name / "migrations"
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "0001_initial.py").write_text(
+        f"{line}\nfrom django.db import migrations\n\n\n"
+        "class Migration(migrations.Migration):\n    initial = True\n",
+        encoding="utf-8",
+    )
+    return name
+
+
+_LATE = (
+    "(neolith.E010) app late: its migrations cannot be loaded: "
+    f"ImproperlyConfigured: {_CONFIGURED}"
+)
+
+
+@pytest.mark.spec("APP-1", "APP-16")
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("hit", KINDS)
+@pytest.mark.parametrize("form", _IMPORTS)
+def test_a_migration_that_imports_a_server_module_is_refused(
+    site: Site, kind: str, hit: str, form: str
+) -> None:
+    """Boot reads migrations on a thread that the importing thread waits for,
+    so an import there that waited for the build would never end: ``run``
+    gives up after ``_WAIT`` seconds. Settings exist by then, so the refusal
+    is the one ``ready()`` gets."""
+    apps = migrating(site, _IMPORTS[form].format(hit=hit))
+    site.deployer({"DATABASES": site.databases("late")})
+    script = _AGAIN.format(kind=kind, other=_OTHER[kind])
+    (name, text), same = run(site, script, apps=apps)
+    assert name == "ImproperlyConfigured"
+    assert _LATE in text.splitlines()
+    assert same == [True] * 6
+
+
+@pytest.mark.spec("APP-1", "APP-16")
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_migration_cannot_import_a_module_that_waits_for_the_build(
+    site: Site, kind: str
+) -> None:
+    """A second thread imports the other module and waits for the build; the
+    migration would wait for that thread's import of it."""
+    other = _OTHER[kind]
+    apps = migrating(site, _IMPORTS["import"].format(hit=other))
+    site.deployer(
+        {"DATABASES": site.databases("late")},
+        below="import builtins\nbuiltins.second.start()\nbuiltins.second.join(1)\n",
+    )
+    [(name, text), same] = run(
+        site,
+        f"""
+        import builtins, threading
+
+        found = []
+        builtins.second = threading.Thread(
+            target=lambda: found.append(load({other!r})), daemon=True
+        )
+        first = load({kind!r})
+        builtins.second.join({_WAIT})
+        show(said(first), [one is first for one in found])
+        """,
+        apps=apps,
+    )
+    assert name == "ImproperlyConfigured"
+    assert _LATE in text.splitlines()
+    assert same == [True]
+
+
+@pytest.mark.spec("APP-1", "APP-16")
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("hit", KINDS)
+def test_other_code_boot_runs_as_it_reads_a_schema_is_refused_too(
+    site: Site, kind: str, hit: str
+) -> None:
+    """Such as a receiver of Django's signal for a new connection."""
+    site.deployer()
+    assert site.migrate().returncode == 0
+    apps = app(
+        site,
+        "listens",
+        f"""\
+        def ready(self):
+            from django.db.backends.signals import connection_created
+            connection_created.connect(self._opened)
+
+        def _opened(self, **kwargs):
+            import neolith.{hit}
+        """,
+    )
+    script = _AGAIN.format(kind=kind, other=_OTHER[kind])
+    (name, text), same = run(site, script, apps=f"{DESK},{apps}")
+    assert name == "ImproperlyConfigured"
+    refused = f"host: Boot failed: ImproperlyConfigured: {_CONFIGURED}"
+    assert refused in text.splitlines()
+    assert same == [True] * 6
+
+
 @pytest.mark.spec("APP-1", "APP-16")
 @pytest.mark.parametrize("kind", KINDS)
 def test_a_command_given_the_file_a_server_loads_says_so(site: Site, kind: str) -> None:
@@ -527,6 +644,44 @@ def test_the_asgi_module_is_imported_in_a_running_loop_and_answers(
 
 @pytest.mark.spec("APP-38")
 @pytest.mark.parametrize("kind", KINDS)
+def test_a_host_of_three_apps_holds_each(migrated: Site, kind: str) -> None:
+    apps = [DESK, "tests.run_apps.nodb", app(migrated, "third", "")]
+    shown = run(
+        migrated,
+        f"""
+        handler = load({kind!r})
+        from django.apps import apps
+        names = [config.name for config in apps.get_app_configs()]
+        show(said(handler), [name for name in names if name in {apps!r}])
+        """,
+        apps=",".join(apps),
+    )
+    assert shown == [_HANDLERS[kind], apps]
+
+
+@pytest.mark.spec("APP-38")
+@pytest.mark.parametrize("kind", KINDS)
+def test_the_import_leaves_the_script_prefix_to_each_request(
+    migrated: Site, kind: str
+) -> None:
+    """As Django's own ``get_wsgi_application()`` does; its commands set the
+    prefix of the thread that loads the apps."""
+    with (migrated.root / "deployer.py").open("a", encoding="utf-8") as module:
+        module.write('FORCE_SCRIPT_NAME = "/below"\n')
+    shown = run(
+        migrated,
+        f"""
+        handler = load({kind!r})
+        from django.conf import settings
+        from django.urls import get_script_prefix
+        show(said(handler), settings.FORCE_SCRIPT_NAME, get_script_prefix())
+        """,
+    )
+    assert shown == [_HANDLERS[kind], "/below", "/"]
+
+
+@pytest.mark.spec("APP-38")
+@pytest.mark.parametrize("kind", KINDS)
 def test_both_modules_in_one_process_serve_one_host(migrated: Site, kind: str) -> None:
     shown = run(
         migrated,
@@ -540,10 +695,18 @@ def test_both_modules_in_one_process_serve_one_host(migrated: Site, kind: str) -
             builtins.runs,
             get(found["wsgi"], "/count/"),
             asyncio.run(aget(found["asgi"], "/count/")),
+            [type(sys.modules[f"neolith.{{kind}}"]) is type(sys) for kind in found],
         )
         """,
     )
-    assert shown == ["WSGIHandler", "ASGIHandler", 1, ["200 OK", "0"], [200, "0"]]
+    assert shown == [
+        "WSGIHandler",
+        "ASGIHandler",
+        1,
+        ["200 OK", "0"],
+        [200, "0"],
+        [True, True],
+    ]
 
 
 @pytest.mark.spec("APP-38")

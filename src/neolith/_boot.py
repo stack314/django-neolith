@@ -45,7 +45,13 @@ connection to a path that holds no file, or an empty one, and it judges a
 SQLite alias's state on a connection of its own before Django's connection
 to the alias reads any migration.
 
-State the module owns (CONTRIBUTING K6): the kept outcome, behind one lock.
+The thread that builds the host waits for that thread. When a server module
+(``neolith.wsgi`` or ``neolith.asgi``) builds it, an import of either on the
+reading thread, such as by a migration, would wait for the build in turn;
+``neolith._entry`` asks ``reads_schema`` and refuses it.
+
+State the module owns (CONTRIBUTING K6): the kept outcome, behind one lock,
+and the threads Boot runs on while it runs (``_BOOTING``, ``_READING``).
 """
 
 import contextlib
@@ -77,6 +83,8 @@ __all__ = [
     "boot",
     "boot_for_tests",
     "code_messages",
+    "keep_refusal",
+    "reads_schema",
     "schema_messages",
     "shadow_messages",
     "state_messages",
@@ -90,6 +98,10 @@ _LOCK: Final = threading.Lock()
 # URLconf or a migration module as it is imported, is refused instead of
 # waiting on the lock that Boot holds.
 _BOOTING: Final[set[int]] = set()
+# The thread that reads the schema, while it does, with the refusal of a server
+# module imported on it, until the read reports it. Only that thread changes or
+# reads its own entry.
+_READING: Final[dict[int, Exception | None]] = {}
 _SHOWN: Final = 300
 _NO_FILE: Final = (
     "the database is in memory, or nothing has created it yet (the migrate "
@@ -117,6 +129,21 @@ class _Kept:
 
 
 _kept: _Kept | None = None
+
+
+def reads_schema() -> bool:
+    """Whether this thread is the one Boot reads the schema on, which the
+    thread that builds the host waits for.
+    """
+    return threading.get_ident() in _READING
+
+
+def keep_refusal(error: Exception) -> None:
+    """Keep ``error``, the refusal of a server module imported on the reading
+    thread, so that Boot reports it whatever becomes of the exception: Python
+    3.12 drops one raised while an ``import`` statement looks at a module.
+    """
+    _READING[threading.get_ident()] = error
 
 
 def _cause(error: BaseException) -> str:
@@ -350,12 +377,17 @@ def schema_messages() -> list[checks.CheckMessage]:
 
     def read() -> None:
         _BOOTING.add(threading.get_ident())
+        _READING[threading.get_ident()] = None
         try:
             outcome.append(_read(databases, hosted, undeclared))
+            refused = _READING[threading.get_ident()]
+            if refused is not None:  # not by an app's migrations
+                raise refused
         except BaseException as error:  # handed to the caller's thread
             failure.append(error)
         finally:
             _BOOTING.discard(threading.get_ident())
+            _READING.pop(threading.get_ident(), None)
 
     thread = threading.Thread(target=read, name="neolith-boot")
     thread.start()
@@ -497,7 +529,9 @@ class _Loader(MigrationLoader):
     in ``excluded``, so that one app whose migrations break the graph hides
     no other app. A dependency on a label left out is dropped from the
     graph; it is still reported, from the migration's own declaration
-    (``neolith.E013``).
+    (``neolith.E013``). A label whose migrations import a server module on the
+    reading thread is broken, whatever became of the refusal in them; the graph
+    of the code, the first one read, judges it.
     """
 
     def __init__(
@@ -508,13 +542,35 @@ class _Loader(MigrationLoader):
         load: bool = True,
     ) -> None:
         self._excluded = excluded
+        self._label = ""
         super().__init__(connection, load=load)
 
     def migrations_module(self, app_label: str) -> tuple[str | None, bool]:  # type: ignore[override]
+        # Django asks for each label in turn, just before it loads it.
+        self._judge()
+        self._label = app_label
         if app_label in self._excluded:
             return None, False
         found: tuple[str | None, bool] = super().migrations_module(app_label)
         return found
+
+    def load_disk(self) -> None:
+        try:
+            super().load_disk()
+        except Exception:
+            self._judge()
+            raise
+        self._judge()
+
+    def _judge(self) -> None:
+        """Raise the kept refusal of a server module, if the migrations of the
+        label loaded last imported one. A loader that reads a database leaves
+        it to the end of the read: other code that ran there was refused.
+        """
+        refused = _READING.get(threading.get_ident())
+        if refused is not None and self.connection is None:
+            _READING[threading.get_ident()] = None
+            raise _Broken(self._label, refused) from refused
 
     @property
     def excluded(self) -> frozenset[str]:
