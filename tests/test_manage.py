@@ -274,6 +274,18 @@ def test_migrate_is_not_passed_on(site: Site, more: list[str]) -> None:
     assert not migrated(site)
 
 
+@pytest.mark.parametrize("command", ["migrate", "run", "check"])
+def test_only_manage_takes_a_separator(site: Site, command: str) -> None:
+    """Another command that dropped what follows the ``--`` would do its own
+    work where the line asks for a check."""
+    ran = site.neolith(command, DESK, "--settings", "deployer", "--", "check")
+    assert (ran.returncode, ran.stdout) == (2, "")
+    last = ran.stderr.splitlines()[-1]
+    assert last == "neolith: error: unrecognized arguments: -- check"
+    assert not imported(site)
+    assert not migrated(site)
+
+
 class _Read(Exception):
     """Raised where Django's dispatcher has read the two options."""
 
