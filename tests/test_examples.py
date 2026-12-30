@@ -12,7 +12,9 @@ it (ADR 0022 Decision 5), and every wait is on a line the host prints, never
 on time (T3).
 
 ``COMMANDS`` is every ``neolith`` command these tests run, written once: the
-tests run what it lists, and the guide's commands must be among them.
+tests run what it lists, and the guide's commands must be among them. What it
+takes from ``MANAGED`` is run by ``tests/test_examples_served.py``, which also
+serves the example under a WSGI and an ASGI server.
 
 The example names SQLite files. When ``tests/databases.py`` is given a server,
 the two tests that run catalog change the databases, and nothing else, in the
@@ -47,6 +49,7 @@ Command = tuple[str, tuple[str, ...], str]
 
 # What the topology tests run: the command, its apps and its settings module.
 # ``--bind`` is not part of it: the tests bind port 0, the guide names a port.
+# What ``neolith manage`` passes on, from the ``--``, is part of the command.
 ATTACHED: list[Command] = [
     ("check", ("catalog", "lending"), "hosts.one_host"),
     ("migrate", ("catalog", "lending"), "hosts.one_host"),
@@ -70,7 +73,11 @@ BOTH: list[Command] = [
     ("check", ("lending",), "hosts.front"),
     ("run", ("lending",), "hosts.front"),
 ]
-COMMANDS: list[Command] = [*ATTACHED, *CATALOG, *LENDING, *BOTH]
+# Django's check of the settings, before a deployment (ADR 0041 Decision 6).
+MANAGED: list[Command] = [
+    ("manage -- check --deploy", ("catalog", "lending"), "hosts.one_host"),
+]
+COMMANDS: list[Command] = [*ATTACHED, *CATALOG, *LENDING, *BOTH, *MANAGED]
 
 
 def app_hashes(project: Path) -> dict[str, str]:
@@ -508,7 +515,7 @@ def test_both_at_once_moves_only_an_idempotent_call(
     assert secret not in runs.printed(*hosts)
 
 
-_NEOLITH = re.compile(r"\bneolith (check|migrate|run)\b")
+_NEOLITH = re.compile(r"\bneolith (check|migrate|run|manage)\b")
 
 
 def _guide_lines(text: str | None = None) -> list[str]:
@@ -552,10 +559,12 @@ def _without_bind(words: list[str]) -> list[str]:
 
 
 def _as_command(line: str) -> Command:
-    words = _without_bind(shlex.split(line))
+    words = shlex.split(line)
+    end = words.index("--") if "--" in words else len(words)
+    words, passed = _without_bind(words[:end]), words[end:]
     assert words[0] == "neolith", line
     assert words[-2] == "--settings", line
-    return words[1], tuple(words[2:-2]), words[-1]
+    return " ".join([words[1], *passed]), tuple(words[2:-2]), words[-1]
 
 
 def test_the_guide_runs_what_ci_runs() -> None:
@@ -624,6 +633,12 @@ def test_a_command_the_guide_changes_is_noticed() -> None:
             _as_command(prefixed)
     assert _as_command(line) not in COMMANDS
     assert _as_command(line.replace("hosts.nowhere", "hosts.one_host")) in COMMANDS
+    # So is a changed command after the ``--``, or one with no ``--``.
+    line = "neolith manage catalog lending --settings hosts.one_host"
+    assert _NEOLITH.search(f"$ {line}")
+    assert _as_command(f"{line} -- check --deploy") in COMMANDS
+    for changed in (line, f"{line} -- check", f"{line} -- check --deploy --tag x"):
+        assert _as_command(changed) not in COMMANDS
 
 
 def test_the_app_hash_sees_a_changed_file_and_not_bytecode(tmp_path: Path) -> None:

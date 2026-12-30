@@ -33,7 +33,7 @@ The first answers `{"isbn": "9780486284736", "name": "Frankenstein", "copies_fre
 export EXAMPLE_LENDING_SECRET=$(python -c 'import secrets; print(secrets.token_urlsafe(32))')
 ```
 
-In the first terminal:
+Holds stay in `.data`, so stop the attached host and remove that directory first; the copies are then as at the start. In the first terminal:
 
 ```
 neolith migrate catalog --settings hosts.catalog_alone
@@ -103,6 +103,43 @@ neolith run lending --settings hosts.front --bind 127.0.0.1:8000
 
 It answers through B, and so does C.
 
+## In production: a WSGI or ASGI server
+
+`neolith run` is a development server. It does not reload when a file changes, so start it again after an edit, and it serves no static files. In production, a WSGI or ASGI server of your choice serves the same host, from the same apps and the same module. This part serves the attached host.
+
+Before a deployment, run two checks, then the migrate step:
+
+```
+neolith check catalog lending --settings hosts.one_host
+neolith manage catalog lending --settings hosts.one_host -- check --deploy
+neolith migrate catalog lending --settings hosts.one_host
+```
+
+The first is neolith's check of the app boundaries. The second is Django's check of the settings; here it warns of the security middleware that this host leaves out, and a warning does not fail it.
+
+A server takes no apps and no `--settings`, so two variables name them:
+
+```
+export NEOLITH_APPS=catalog,lending
+export NEOLITH_SETTINGS=hosts.one_host
+```
+
+Then start a WSGI server, such as gunicorn:
+
+```
+gunicorn neolith.wsgi:application --bind 127.0.0.1:8000
+```
+
+or an ASGI server, such as uvicorn:
+
+```
+uvicorn neolith.asgi:application --host 127.0.0.1 --port 8000
+```
+
+Neither comes with neolith; install the one you use. Holds stay in `.data`, so remove it and run the migrate step again before each server; the two requests of the attached part then give the same answers under each. A host that is refused, such as one whose migrate step was left out, answers no request: both servers print the refusal and end. The [host notes](../docs/django-host.md#serving-in-production) say what other servers need to end then, uvicorn with several workers among them.
+
+The detached hosts are served the same way, each with its own apps, its own module and the `EXAMPLE_` variables it reads.
+
 ## Testing lending without catalog
 
 `lending_tests/` tests lending's views with no catalog app and no database. Its settings module hosts lending beside a stand-in, a small app that provides `catalog.v1` with answers the tests pick. With `pytest` and `pytest-django` installed, run it from this directory:
@@ -125,4 +162,5 @@ A stand-in can end a call with any error kind the contract admits except `unavai
 - A host never calls catalog both in-process and remotely: it hosts it or lists a provider for it, not both.
 - The hosts keep no sessions or cookies, so Django's CSRF protection has nothing to protect here, and they do not list its middleware. A host with sessions keeps it.
 - Lending sends no principal, so catalog declares `principal_from=()`. Where lending acts for a user, catalog lists lending there.
-- The key is neolith's shared-secret backend, which is for development, and the server is Django's development server. SQLite is shared by files on one machine; a deployment shares a server database and runs the migrate step from one place.
+- The key is neolith's shared-secret backend, which is for development. SQLite is shared by files on one machine; a deployment shares a server database and runs the migrate step from one place.
+- The hosts answer to the loopback names alone. A deployment lists its own in `ALLOWED_HOSTS`, and its server or a proxy in front of it takes care of TLS and static files.
