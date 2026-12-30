@@ -42,7 +42,7 @@ from neolith._jcs import canonical, canonical_text
 from neolith._nesting import deeper_than
 from neolith._portable import SAFE_INTEGER_MAX, text_problem
 
-__all__ = ["CallContext", "Principal", "UsageError"]
+__all__ = ["BlockingCallWarning", "CallContext", "Principal", "UsageError"]
 
 # Spec 03: a principal's base64url encoding is at most 4096 bytes.
 PRINCIPAL_LIMIT = 4096
@@ -75,6 +75,21 @@ class UsageError(RuntimeError):
       second time; and by its exit when it is not the current scope where
       its block ends, or is current there but in another context than it was
       entered in, unless the block ends with a signal to stop.
+    """
+
+
+class BlockingCallWarning(RuntimeWarning):
+    """A connector call made in a thread whose event loop is running.
+
+    The call blocks that loop until it ends, and nothing else on the loop
+    runs meanwhile. Make it through ``asgiref.sync.sync_to_async`` instead.
+
+    The connector issues it through Python's ``warnings``, at the line of the
+    code that calls the connector, before any of the call's checks; the call
+    then goes on to the outcome it has without the warning. Python's warning
+    filters decide how often it is shown, and are the only way to silence it.
+    Under a filter that makes it an error, the call raises it before any of
+    its steps has run. It is neither a ``UsageError`` nor a ``ContractError``.
     """
 
 

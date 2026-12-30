@@ -33,7 +33,7 @@ from django.core.handlers import base
 from django.core.handlers.wsgi import WSGIHandler
 from django.test import RequestFactory, override_settings
 
-from neolith import _context
+from neolith import BlockingCallWarning, _context
 from neolith.middleware import RootMiddleware
 from tests import host_apps, request_site
 from tests.asgi_call import call_asgi
@@ -854,7 +854,8 @@ def test_a_disconnect_inside_the_body_s_await_cleans_up_in_the_root(
 
         await _asgi("/acleaned/", disconnect=gone, on_send=on_send)
 
-    asyncio.run(run())
+    with pytest.warns(BlockingCallWarning):  # the clean-up calls directly
+        asyncio.run(run())
     assert request_site.SEEN == ["as web"]
     assert _closed(request_site.HELD[-1])
 
@@ -878,7 +879,8 @@ def test_an_async_body_stopped_at_a_yield_cleans_up_after_the_response(
 
         await _asgi("/acleaned/", disconnect=gone, on_send_async=blocked)
 
-    asyncio.run(run())
+    with pytest.warns(BlockingCallWarning):  # the clean-up calls directly
+        asyncio.run(run())
     assert request_site.SEEN == ["usage error"]
     assert _closed(request_site.HELD[-1])
 

@@ -11,8 +11,10 @@ principal middleware, so Django runs it in sync mode.
 """
 
 import asyncio
+import contextlib
 import secrets
 import threading
+import warnings
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -30,7 +32,7 @@ from django.db import connections
 from django.db.backends.signals import connection_created
 from django.test import Client, override_settings
 
-from neolith import _principal
+from neolith import BlockingCallWarning, _principal
 from tests import host_apps, request_site
 from tests.asgi_call import call_asgi
 from tests.host_apps.couriers import services as courier_services
@@ -383,7 +385,14 @@ def test_a_sync_view_calls_as_the_user_on_the_request(
 def test_an_async_view_calls_as_the_user_on_the_request(
     users: dict[str, str], mode: str, query: str, expected: str | None
 ) -> None:
-    with override_settings(MIDDLEWARE=_middleware(mode)):
+    """A call made in the event loop, which is reported, needs no I/O once
+    ``alogin`` or ``alogout`` has put a plain user on the request."""
+    reported: contextlib.AbstractContextManager[object] = (
+        contextlib.nullcontext()
+        if query.endswith("via=thread")
+        else pytest.warns(BlockingCallWarning)
+    )
+    with override_settings(MIDDLEWARE=_middleware(mode)), reported:
         served = serve(mode, f"/principal/awho/?{query}", {"Cookie": users["first"]})
     want = "nobody" if expected is None else f"user {_subject(expected)}"
     assert served.body == want.encode()
@@ -410,10 +419,33 @@ def test_a_sync_call_in_the_event_loop_that_reads_the_session_fails(
 ) -> None:
     """A synchronous first call made in the event loop reads the session
     there, Django refuses it, and the failure is the root's (ADR 0023
-    Consequences), so a later call through ``sync_to_async`` fails too."""
-    with override_settings(MIDDLEWARE=_middleware(mode)):
+    Consequences), so a later call through ``sync_to_async`` fails too. The
+    call is reported before it fails (ADR 0040 Decision 4)."""
+    with (
+        override_settings(MIDDLEWARE=_middleware(mode)),
+        pytest.warns(BlockingCallWarning) as reported,
+    ):
         served = serve(mode, "/principal/awho/?then=thread", {"Cookie": users["first"]})
     assert served.body == b"refused internal, refused internal"
+    assert len(reported) == 1
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_report_raised_by_a_filter_leaves_the_principal_to_the_next_call(
+    users: dict[str, str], mode: str
+) -> None:
+    """ADR 0040 Decision 4: under a filter that makes the report an error, no
+    search for the root's principal has started, so nothing is fixed for the
+    root, and a later call through ``sync_to_async`` carries the user."""
+    with (
+        override_settings(MIDDLEWARE=_middleware(mode)),
+        warnings.catch_warnings(),
+    ):
+        warnings.simplefilter("error", BlockingCallWarning)
+        served = serve(mode, "/principal/awho/?then=thread", {"Cookie": users["first"]})
+    me = f"user {_subject('first')}"
+    assert served.body == f"not made, {me}".encode()
+    assert [me] == request_site.WHOM
 
 
 # Case 11: concurrent first calls
@@ -464,7 +496,7 @@ PLACES = (
 
 @pytest.mark.spec("APP-51", "APP-56")
 @pytest.mark.parametrize("place", PLACES)
-@pytest.mark.parametrize("view", ["who", "awho"])
+@pytest.mark.parametrize("view", ["who/", "awho/?via=thread"])
 @pytest.mark.parametrize("mode", MODES)
 def test_a_call_from_any_process_view_of_a_bound_root_has_its_principal(
     users: dict[str, str], mode: str, view: str, place: str
@@ -472,7 +504,7 @@ def test_a_call_from_any_process_view_of_a_bound_root_has_its_principal(
     """A middleware's ``process_view`` runs in the bound root wherever it is
     listed, so its call and the view's carry the one principal."""
     with override_settings(MIDDLEWARE=_around(mode, CALLS_IN_VIEW, place)):
-        served = serve(mode, f"/principal/{view}/", {"Cookie": users["first"]})
+        served = serve(mode, f"/principal/{view}", {"Cookie": users["first"]})
     me = f"user {_subject('first')}"
     assert served.body == me.encode()
     assert [me, me] == request_site.WHOM

@@ -7,6 +7,7 @@ import functools
 import io
 from collections.abc import AsyncIterator, Iterator
 
+from asgiref.sync import sync_to_async
 from django.http import (
     FileResponse,
     Http404,
@@ -21,6 +22,7 @@ from django.views.decorators.cache import never_cache
 from django.views.decorators.csrf import csrf_exempt
 
 from tests import request_site as site
+from tests.declaration_contracts import Level, Sku
 from tests.host_apps.stock.views import Guarded
 
 
@@ -31,7 +33,14 @@ def page(request: HttpRequest) -> HttpResponse:
 
 async def apage(request: HttpRequest) -> HttpResponse:
     site.hold()
-    return HttpResponse(site.ask())
+    return HttpResponse(await sync_to_async(site.ask)())
+
+
+async def adirect(request: HttpRequest) -> HttpResponse:
+    """Calls in the event loop, which the connector reports (ADR 0040)."""
+    level = site.couriers.quote(Sku(sku="ab"))
+    assert isinstance(level, Level)
+    return HttpResponse(f"on hand {level.on_hand}")
 
 
 class PageView(View):
@@ -64,7 +73,7 @@ def _body() -> Iterator[bytes]:
 async def _abody() -> AsyncIterator[bytes]:
     site.hold()
     yield b"<"
-    yield site.ask().encode()
+    yield (await sync_to_async(site.ask)()).encode()
     yield b">"
 
 
@@ -96,7 +105,7 @@ async def _hanging() -> AsyncIterator[bytes]:
     site.hold()
     yield b"<"
     await asyncio.Event().wait()
-    yield site.ask().encode()
+    yield (await sync_to_async(site.ask)()).encode()
 
 
 def hang(request: HttpRequest) -> StreamingHttpResponse:
@@ -162,6 +171,9 @@ def _cleaned() -> Iterator[bytes]:
 
 
 async def _acleaned() -> AsyncIterator[bytes]:
+    """Its clean-up calls in the event loop, on purpose: a loop that is
+    stopping cancels a clean-up that waits, so one with an ``await`` in it
+    might not get to its call. The connector reports the call (ADR 0040)."""
     site.hold()
     try:
         yield b"<"

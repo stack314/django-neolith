@@ -149,9 +149,11 @@ API_GROUPS: dict[str, tuple[str, str, tuple[str, ...]]] = {
     ),
     "errors": (
         "Errors",
-        "The exceptions neolith raises, and the one a backend raises to refuse "
-        "a credential (ADR 0027).",
+        "The exceptions neolith raises, the one a backend raises to refuse a "
+        "credential (ADR 0027), and the warning a connector issues for a call "
+        "that blocks an event loop (ADR 0040).",
         (
+            "BlockingCallWarning",
             "ContractError",
             "ContractDefinitionError",
             "CredentialRefused",

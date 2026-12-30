@@ -15,6 +15,7 @@ from django.views import View
 from django.views.decorators.cache import cache_page
 from django.views.decorators.vary import vary_on_headers
 
+from neolith import BlockingCallWarning
 from neolith.principals import vary_on_principal
 from tests import request_site as site
 
@@ -48,8 +49,10 @@ def who(request: HttpRequest) -> HttpResponse:
 
 async def awho(request: HttpRequest) -> HttpResponse:
     """``?do=alogin&as=<name>`` or ``?do=alogout`` first, then one call,
-    made in the event loop, or with ``?via=thread`` through
-    ``sync_to_async``."""
+    made in the event loop, which the connector reports (ADR 0040), or with
+    ``?via=thread`` through ``sync_to_async``. ``?then=thread`` makes both;
+    a warning filter that raises the report keeps the first from being
+    made."""
     do = request.GET.get("do", "")
     if do == "alogin":
         user = await get_user_model().objects.aget(username=request.GET["as"])
@@ -58,7 +61,10 @@ async def awho(request: HttpRequest) -> HttpResponse:
         await alogout(request)
     if request.GET.get("via") == "thread":
         return HttpResponse(await sync_to_async(site.whom)())
-    first = site.whom()
+    try:
+        first = site.whom()
+    except BlockingCallWarning:
+        first = "not made"
     if request.GET.get("then") == "thread":
         # A later call, through sync_to_async, after one in the event loop.
         return HttpResponse(f"{first}, {await sync_to_async(site.whom)()}")
