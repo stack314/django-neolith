@@ -19,7 +19,7 @@ import threading
 import time
 from collections.abc import Buffer, Callable, Iterator, Sequence
 from types import SimpleNamespace, TracebackType
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NoReturn
 
 import pytest
 from django.test import override_settings
@@ -2479,6 +2479,53 @@ def test_a_resolution_that_cannot_wake_the_waiting_calls_holds_up_no_other_call(
     finally:
         go.set()
     assert caller.ended() == SERVED
+
+
+def test_a_resolution_no_call_waits_on_is_not_woken_before_the_waiting_calls(
+    resolver: Resolver, capped: Pool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The calls that began these four were interrupted, say, and left the
+    # events' own locks held: set() on one of them never returns.
+    resolver.fill(capped)
+    go = threading.Event()
+    for lookup in capped._running:
+        monkeypatch.setattr(lookup.done, "set", lambda: go.wait(30))
+    caller = Caller(capped)
+    waits(1)
+    try:
+        resolver.held[0].found = True
+        resolver.held[0].end.set()
+        assert caller.ended() == SERVED
+    finally:
+        go.set()
+
+
+class LeftHeld:
+    """A lock whose first holder is interrupted as it takes it, and keeps it."""
+
+    held = False
+
+    def __enter__(self) -> None:
+        assert not self.held, "a wait that never ends"
+        self.held = True
+        raise KeyboardInterrupt
+
+    def __exit__(self, *args: object) -> None:
+        raise AssertionError("the lock was never entered")
+
+
+def test_an_interrupt_that_leaves_the_pools_lock_held_ends_the_call(
+    resolver: Resolver, capped: Pool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # From Python 3.14 on, a signal is handled between a lock's __enter__ and
+    # the body of its with statement.
+    def stop() -> NoReturn:
+        raise AssertionError("the call has time left")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(capped, "_lock", LeftHeld())
+        with pytest.raises(KeyboardInterrupt):
+            capped._resolve(resolver.at + 5, stop)
 
 
 def interrupted(resolver: Resolver, pool: Pool, running: int) -> None:

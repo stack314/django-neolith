@@ -450,16 +450,18 @@ class Pool:
                 left = until - _now()
                 ended = left > 0 and lookup.done.wait(left)
             finally:
-                # What the pool still holds has not ended. An interrupt can
-                # leave its event's lock held, so no later call may join it
-                # once nobody waits on it.
-                with self._lock:
-                    if joined is not None:
+                # An interrupt as the call took the pool's lock can leave it
+                # held: with nothing to take back, do not wait for it here.
+                if joined is not None:
+                    # What the pool still holds has not ended. An interrupt can
+                    # leave its event's lock held, so no later call may join it
+                    # once nobody waits on it.
+                    with self._lock:
                         joined.waiting -= 1
-                    if self._lookup is not None and not self._lookup.waiting:
-                        self._lookup = None
-                    if self._first is not None and not self._first.waiting:
-                        self._first = None
+                        if self._lookup is not None and not self._lookup.waiting:
+                            self._lookup = None
+                        if self._first is not None and not self._first.waiting:
+                            self._first = None
             if not ended:
                 break
             if lookup.result or not full:
@@ -507,9 +509,12 @@ class Pool:
                 if lookup in self._running:
                     self._running.remove(lookup)
                     first, self._first = self._first, None
+                waited = lookup.waiting > 0
             # An interrupt in Event.wait can leave the event's own lock held,
-            # and set() then never returns: not while the pool's lock is held.
-            lookup.done.set()
+            # and set() then never returns: not while the pool's lock is held,
+            # and not for an event no call waits on, before the one that some do.
+            if waited:
+                lookup.done.set()
             if first is not None:
                 first.result = lookup.result
                 first.done.set()
