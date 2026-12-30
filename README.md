@@ -181,7 +181,7 @@ $ export NEOLITH_APPS=inventory,shop NEOLITH_SETTINGS=deploy
 $ gunicorn neolith.wsgi:application
 ```
 
-An ASGI server is given `neolith.asgi:application`. The other form is a settings module like the one above, which a host with a `default` database needs. A host that is refused raises as the server imports it, and the [host notes](https://github.com/stack314/django-neolith/blob/main/docs/django-host.md#serving-in-production) say how each server is made to stop then.
+An ASGI server is given `neolith.asgi:application`. The other form is a settings module like `settings.py` above, which a host with a `default` database needs. A host that is refused raises as the server imports it, and the [host notes](https://github.com/stack314/django-neolith/blob/main/docs/django-host.md#serving-in-production) say how each server is made to stop then.
 
 Django's commands, and those of the apps, reach the same host after a `--`:
 

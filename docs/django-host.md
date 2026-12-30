@@ -288,7 +288,7 @@ neolith manage <app> --settings <module> -- shell
 **Name the database.** The host has no `default` database, and neolith does not choose another. Give each of these commands `--database <label>`, with the label of the app: `dbshell`, `dumpdata`, `flush`, `inspectdb`, `loaddata`, `showmigrations`, `sqlflush`, `sqlmigrate` and `sqlsequencereset`.
 
 ```
-neolith manage <app> [<app> ...] --settings <module> -- showmigrations --database <label>
+neolith manage <app> [<app> ...] --settings <module> -- showmigrations <label> --database <label>
 ```
 
 Without it, most of them end in Django's error for a blank `default`, "settings.DATABASES is improperly configured", and `neolith` adds a line that names the option. Two end without an error and look right: `dumpdata`, with a label or without, writes `[]`, and `sqlsequencereset <label>` prints "No sequences found."
@@ -302,7 +302,7 @@ Without it, most of them end in Django's error for a blank `default`, "settings.
 **`test`** runs in one process. A class or a run may need more:
 
 - Each `TestCase` and `TransactionTestCase` names the databases it uses, as in `databases = {"<label>"}`. Django's own default is `default`, which this host does not have, so a class that names none fails, even one that touches no database.
-- Tests that use `self.client` or a `LiveServerTestCase` need `neolith.testing.boot()`, called once in the run and before the first of them, such as in the `__init__.py` of the app's `tests` package. Without it the host reads each database's schema as it boots, and refuses one that is held in memory, as SQLite's test database is, or that the run did not make.
+- Tests that use `self.client` or a `LiveServerTestCase` need `neolith.testing.boot()`, called once in the run and before the first of them, such as in the `__init__.py` of the app's `tests` package. Without it the host reads each database's schema as it boots, and refuses one that is held in memory, as SQLite's test database is, or that the run did not make. A second call in one run fails, so for apps that are tested together, put the call in one module that each app's `tests` package imports. A `LiveServerTestCase` also needs `STATIC_URL` in the deployer's module, as in any Django project.
 - With `--parallel`, a run of more than one test class also works where worker processes are forked. Workers started another way have no settings: `spawn` is the default on macOS and Windows, and `forkserver` on other systems from Python 3.14. On Django 6.1 the run then fails under both. On Django 5.2 it does not end under `spawn` and has to be stopped; `forkserver` is not supported by that release, so `--parallel` alone runs in one process, and `--parallel <n>` with more than one process fails or does not end.
 
 A suite that runs in parallel under `spawn`, or under `forkserver` on Django 6.1, or that runs under pytest-django, uses a settings module.
