@@ -437,25 +437,29 @@ class Pool:
         (ADR 0039 Decision 5).
         """
         while until - _now() > 0:
-            with self._lock:
-                full = len(self._running) >= RESOLUTION_LIMIT
-                if full:
-                    lookup = self._first = self._first or _Lookup()
-                else:
-                    lookup = self._lookup or self._start_lookup()
-                lookup.waiting += 1
-            left = until - _now()
+            joined: _Lookup | None = None
             try:
+                with self._lock:
+                    full = len(self._running) >= RESOLUTION_LIMIT
+                    if full:
+                        lookup = self._first = self._first or _Lookup()
+                    else:
+                        lookup = self._lookup or self._start_lookup()
+                    lookup.waiting += 1
+                    joined = lookup
+                left = until - _now()
                 ended = left > 0 and lookup.done.wait(left)
             finally:
+                # What the pool still holds has not ended. An interrupt can
+                # leave its event's lock held, so no later call may join it
+                # once nobody waits on it.
                 with self._lock:
-                    lookup.waiting -= 1
-                    if (
-                        not lookup.done.is_set()
-                        and not lookup.waiting
-                        and self._lookup is lookup
-                    ):
+                    if joined is not None:
+                        joined.waiting -= 1
+                    if self._lookup is not None and not self._lookup.waiting:
                         self._lookup = None
+                    if self._first is not None and not self._first.waiting:
+                        self._first = None
             if not ended:
                 break
             if lookup.result or not full:

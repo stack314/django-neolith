@@ -19,7 +19,7 @@ import threading
 import time
 from collections.abc import Buffer, Callable, Iterator, Sequence
 from types import SimpleNamespace, TracebackType
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 from django.test import override_settings
@@ -2079,10 +2079,13 @@ class Resolver:
         self.address = address
         self.held: list[Held] = []
         self.changed = threading.Condition()
+        self.over = False
 
     def __call__(self, host: str, *args: object) -> list[object]:
         held = Held(threading.current_thread())
         with self.changed:
+            if self.over:
+                raise socket.gaierror("the test is over")
             place = len(self.held)
             self.held.append(held)
             self.changed.notify_all()
@@ -2114,21 +2117,28 @@ class Resolver:
         CountingEvent.waiting = 0
 
     def finish(self) -> None:
+        """End every resolution, those that begin from now on too, and call."""
+        with self.changed:
+            self.over = True
         for held in self.held:
             held.end.set()
-        for held in self.held:
-            held.thread.join(10)
-            assert not held.thread.is_alive()
+        threads = [held.thread for held in self.held]
+        for thread in threads + [caller.thread for caller in Caller.started]:
+            thread.join(10)
+            assert not thread.is_alive()
 
 
 class Caller:
     """A call on a thread of its own, and how it ended."""
+
+    started: ClassVar[list["Caller"]] = []
 
     def __init__(self, pool: Pool) -> None:
         self.pool = pool
         self.outcome: Response | ClientError | None = None
         self.thread = threading.Thread(target=self._run)
         self.thread.start()
+        Caller.started.append(self)
 
     def _run(self) -> None:
         try:
@@ -2183,6 +2193,7 @@ def resolver(
     monkeypatch.setattr(_http, "_getaddrinfo", made)
     monkeypatch.setattr(_http, "_Lookup", lookup)
     monkeypatch.setattr(CountingEvent, "waiting", 0)
+    monkeypatch.setattr(Caller, "started", [])
     yield made
     made.finish()
 
@@ -2468,6 +2479,91 @@ def test_a_resolution_that_cannot_wake_the_waiting_calls_holds_up_no_other_call(
     finally:
         go.set()
     assert caller.ended() == SERVED
+
+
+def interrupted(resolver: Resolver, pool: Pool, running: int) -> None:
+    """Make a call that an interrupt ends while ``running`` resolutions run.
+
+    Below four it has started one more, which no call waits on now.
+    """
+    with pytest.raises(KeyboardInterrupt):
+        call(pool, deadline=resolver.at + 5)
+    resolver.began(running or 1)
+    assert (pool._lookup, pool._first) == (None, None)
+
+
+def served_after(resolver: Resolver, pool: Pool, running: int) -> None:
+    """The next call is served as if the interrupted one had not been made."""
+    CountingEvent.waiting = 0
+    after = Caller(pool)
+    waits(1)
+    # Below four it starts its own; at four it takes the first to end.
+    resolver.began(running or 2)
+    resolver.release(0 if running else 1, found=True)
+    assert after.ended() == SERVED
+
+
+@pytest.mark.parametrize("running", [0, 4])
+def test_no_later_call_waits_on_the_event_of_an_interrupted_wait(
+    resolver: Resolver, capped: Pool, monkeypatch: pytest.MonkeyPatch, running: int
+) -> None:
+    # An interrupt in Event.wait can leave the event's own lock held, and a
+    # later wait on that event then never returns, whatever its limit.
+    resolver.fill(capped, running)
+    left_held: list[threading.Event] = []
+    real = CountingEvent.wait
+
+    def wait(event: CountingEvent, timeout: float | None = None) -> bool:
+        assert event not in left_held, "a wait that never returns"
+        if not left_held:
+            left_held.append(event)
+            raise KeyboardInterrupt
+        return real(event, timeout)
+
+    monkeypatch.setattr(CountingEvent, "wait", wait)
+    interrupted(resolver, capped, running)
+    served_after(resolver, capped, running)
+
+
+@pytest.mark.parametrize("running", [0, 4])
+def test_a_call_interrupted_before_its_wait_is_not_counted_as_waiting(
+    resolver: Resolver, capped: Pool, monkeypatch: pytest.MonkeyPatch, running: int
+) -> None:
+    resolver.fill(capped, running)
+
+    def clock() -> float:
+        # The first reading after the call is counted, before it waits.
+        joined = capped._lookup or capped._first
+        if joined is not None and joined.waiting:
+            raise KeyboardInterrupt
+        return resolver.at
+
+    with monkeypatch.context() as patched:
+        patched.setattr(_http, "_now", clock)
+        interrupted(resolver, capped, running)
+    served_after(resolver, capped, running)
+
+
+def test_an_interrupt_leaves_the_other_calls_on_the_same_wait(
+    resolver: Resolver, capped: Pool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resolver.fill(capped)
+    other = Caller(capped)
+    waits(1)
+    first = capped._first
+
+    def wait(event: CountingEvent, timeout: float | None = None) -> bool:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patched:
+        patched.setattr(CountingEvent, "wait", wait)
+        with pytest.raises(KeyboardInterrupt):
+            call(capped, deadline=resolver.at + 5)
+    assert first is not None
+    assert capped._first is first
+    assert first.waiting == 1
+    resolver.release(0, found=True)
+    assert other.ended() == SERVED
 
 
 class Bug(Exception):
