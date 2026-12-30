@@ -109,8 +109,16 @@ _REACHED: dict[str, tuple[object, list[Callable[[Any], bool]]]] = {
         Annotated[int, Field(gt=-2, ge=-5, lt=2, le=5)],
         [lambda v: v == -1, lambda v: v == 1],
     ),
+    "integer, inclusive bounds the tighter": (
+        Annotated[int, Field(gt=-5, ge=-2, lt=5, le=2)],
+        [lambda v: v == -2, lambda v: v == 2],
+    ),
     "integer, multiples": (
         Annotated[int, Field(ge=-7, le=7, multiple_of=3)],
+        [lambda v: v == -6, lambda v: v == 6],
+    ),
+    "integer, multiples of a whole float": (
+        Annotated[int, Field(ge=-7, le=7, multiple_of=2.0)],
         [lambda v: v == -6, lambda v: v == 6],
     ),
     "number": (float, [lambda v: v > 2**53, lambda v: v < -(2**53), lambda v: v == 0]),
@@ -124,6 +132,10 @@ _REACHED: dict[str, tuple[object, list[Callable[[Any], bool]]]] = {
             lambda v: v == math.nextafter(-1.5, 0),
             lambda v: v == math.nextafter(1.5, 0),
         ],
+    ),
+    "number, inclusive bounds the tighter": (
+        Annotated[float, Field(gt=-2, ge=-1.5, lt=2, le=1.5)],
+        [lambda v: v == -1.5, lambda v: v == 1.5],
     ),
     "date": (
         date,
@@ -158,6 +170,10 @@ _REACHED: dict[str, tuple[object, list[Callable[[Any], bool]]]] = {
     "map of literals": (
         dict[Literal["s", "m"], bool],
         [lambda v: v == {}, lambda v: set(v) == {"s", "m"}],
+    ),
+    "map of literals with lengths": (
+        Annotated[dict[Literal["s", "m", "l"], bool], Field(max_length=2)],
+        [lambda v: v == {}, lambda v: len(v) == 2],
     ),
     "decimal": (
         Decimal128,
@@ -271,6 +287,11 @@ _PART = {"type": "number", "minimum": -DOUBLE_MAX, "maximum": DOUBLE_MAX}
         {"type": "array", "items": _BOOLEAN, "uniqueItems": True},
         {"type": "object"},
         {"type": "object", "additionalProperties": _BOOLEAN, "patternProperties": {}},
+        {
+            "type": "object",
+            "additionalProperties": _BOOLEAN,
+            "propertyNames": {"type": "integer"},
+        },
         {"type": "object", "properties": {}, "additionalProperties": _BOOLEAN},
         {"type": "object", "properties": {"a": _BOOLEAN}, "required": ["b"]},
         {"anyOf": [_BOOLEAN]},
