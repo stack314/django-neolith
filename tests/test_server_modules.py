@@ -489,13 +489,14 @@ def test_a_migration_that_imports_a_server_module_is_refused(
     """Boot reads migrations on a thread that the importing thread waits for,
     so an import there that waited for the build would never end: ``run``
     gives up after ``_WAIT`` seconds. Settings exist by then, so the refusal
-    is the one ``ready()`` gets."""
-    apps = migrating(site, _IMPORTS[form].format(hit=hit))
-    site.deployer({"DATABASES": site.databases("late")})
+    is the one ``ready()`` gets. It names the app that imports, not the one
+    whose migrations are read first."""
+    late = migrating(site, _IMPORTS[form].format(hit=hit))
+    site.deployer({"DATABASES": site.databases("desk", "late")})
     script = _AGAIN.format(kind=kind, other=_OTHER[kind])
-    (name, text), same = run(site, script, apps=apps)
+    (name, text), same = run(site, script, apps=f"{DESK},{late}")
     assert name == "ImproperlyConfigured"
-    assert _LATE in text.splitlines()
+    assert [line for line in text.splitlines() if "neolith.E010" in line] == [_LATE]
     assert same == [True] * 6
 
 
@@ -532,25 +533,10 @@ def test_a_migration_cannot_import_a_module_that_waits_for_the_build(
     assert same == [True]
 
 
-@pytest.mark.spec("APP-1", "APP-16")
-@pytest.mark.parametrize("kind", KINDS)
-@pytest.mark.parametrize("hit", KINDS)
-@pytest.mark.parametrize(
-    ("own", "where"),
-    [(True, "database desk"), (False, "app desk: database desk")],
-    ids=["state", "migrations"],
-)
-def test_other_code_boot_runs_as_it_reads_a_schema_is_refused_too(
-    site: Site, kind: str, hit: str, own: bool, where: str
-) -> None:
-    """Such as a receiver of Django's signal for a new connection. Boot opens
-    one of its own to judge the database's state, then Django's to read its
-    migrations. It reports the refusal for that database alone, with what else
-    it refuses."""
-    late = migrating(site, "")
-    site.deployer({"DATABASES": site.databases("desk", "late")})
-    assert site.migrate(DESK, late).returncode == 0
-    listens = app(
+def listening(site: Site, own: bool, line: str) -> str:
+    """Write an app that runs ``line`` when a connection to ``desk`` opens:
+    Boot's own to it, or Django's."""
+    return app(
         site,
         "listens",
         f"""\
@@ -562,9 +548,31 @@ def test_other_code_boot_runs_as_it_reads_a_schema_is_refused_too(
             from django.db import connections
             own = connection is not connections[connection.alias]
             if connection.alias == "desk" and own is {own}:
-                import neolith.{hit}
+                exec({line!r})
         """,
     )
+
+
+@pytest.mark.spec("APP-1", "APP-16")
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("hit", KINDS)
+@pytest.mark.parametrize("form", ["import", "caught"])
+@pytest.mark.parametrize(
+    ("own", "where"),
+    [(True, "database desk"), (False, "app desk: database desk")],
+    ids=["state", "migrations"],
+)
+def test_other_code_boot_runs_as_it_reads_a_schema_is_refused_too(
+    site: Site, kind: str, hit: str, form: str, own: bool, where: str
+) -> None:
+    """Such as a receiver of Django's signal for a new connection. Boot opens
+    one of its own to judge the database's state, then Django's to read its
+    migrations. It reports the refusal for that database alone, with what else
+    it refuses."""
+    late = migrating(site, "")
+    site.deployer({"DATABASES": site.databases("desk", "late")})
+    assert site.migrate(DESK, late).returncode == 0
+    listens = listening(site, own, _IMPORTS[form].format(hit=hit))
     with (site.root / "deployer.py").open("a", encoding="utf-8") as module:
         module.write("ROOT_URLCONF = 'missing'\n")
     script = _AGAIN.format(kind=kind, other=_OTHER[kind])
@@ -579,23 +587,70 @@ def test_other_code_boot_runs_as_it_reads_a_schema_is_refused_too(
     assert same == [True] * 6
 
 
+@pytest.mark.spec("APP-1", "APP-16")
+@pytest.mark.parametrize("order", [("desk", "late"), ("late", "desk")])
+def test_a_caught_refusal_is_not_reported_for_another_database(
+    site: Site, order: tuple[str, str]
+) -> None:
+    """Boot opens ``desk``, whose file is there, and finds it in memory."""
+    late = migrating(site, "")
+    files = {
+        label: {
+            "ENGINE": "django.db.backends.sqlite3",
+            "NAME": str(site.root / f"{label}.db"),
+        }
+        for label in order
+    }
+    site.deployer({"DATABASES": files})
+    assert site.migrate(DESK, late).returncode == 0
+    files["desk"]["NAME"] = f"file:{files['desk']['NAME']}?mode=memory"
+    site.deployer({"DATABASES": files})
+    listens = listening(site, True, _IMPORTS["caught"].format(hit="wsgi"))
+    [(name, text)] = run(
+        site, "show(said(load('wsgi')))", apps=f"{DESK},{late},{listens}"
+    )
+    assert name == "ImproperlyConfigured"
+    (_, line) = text.splitlines()
+    assert line.startswith("(neolith.E007) database desk: ")
+
+
 @pytest.mark.spec("APP-38")
 @pytest.mark.parametrize("kind", KINDS)
 def test_a_migration_may_look_at_a_server_module_without_importing_it(
     site: Site, kind: str
 ) -> None:
-    """As code that goes through ``sys.modules`` does."""
+    """As code that goes through ``sys.modules`` does. Python reads whether the
+    module is still being imported for a missing attribute, and from 3.14 on
+    for its annotations."""
     apps = migrating(
         site,
-        "import importlib.util, sys\n"
-        f"importlib.util.find_spec('neolith.{kind}')\n"
-        "[getattr(m, '__spec__', None) for m in [*sys.modules.values()]]\n"
-        "repr(sys.modules)\n",
+        f"""\
+import builtins, importlib.util, sys
+importlib.util.find_spec("neolith.{kind}")
+[getattr(m, "__spec__", None) for m in [*sys.modules.values()]]
+repr(sys.modules)
+builtins.said = ""
+if found := sys.modules.get("neolith.{kind}"):
+    try:
+        found.application
+    except AttributeError as error:
+        builtins.said = str(error)
+    found.__annotations__
+""",
     )
     site.deployer({"DATABASES": site.databases("desk", "late")})
     assert site.migrate(DESK, apps).returncode == 0
-    shown = run(site, f"show(said(load({kind!r})))", apps=f"{DESK},{apps}")
-    assert shown == [_HANDLERS[kind]]
+    handler, words = run(
+        site,
+        f"""
+        handler = load({kind!r})
+        import builtins
+        show(said(handler), builtins.said)
+        """,
+        apps=f"{DESK},{apps}",
+    )
+    assert handler == _HANDLERS[kind]
+    assert words.startswith(f"partially initialized module 'neolith.{kind}' ")
 
 
 @pytest.mark.spec("APP-38")
@@ -706,6 +761,51 @@ def test_the_asgi_module_is_imported_in_a_running_loop_and_answers(
     assert shown == ["ASGIHandler", [200, "0"]]
 
 
+# Puts a second build of ``sqlite3`` in the place of the first, as a deployer
+# does who needs a newer SQLite than Python's.
+_SWAP = """\
+import builtins, sys
+builtins.early = [m for m in ("sqlite3", "neolith._boot") if m in sys.modules]
+import sqlite3
+builtins.first = sqlite3.Connection
+for name in ("_sqlite3", "sqlite3", "sqlite3.dbapi2"):
+    del sys.modules[name]
+import sqlite3
+assert sqlite3.Connection is not builtins.first
+"""
+
+
+@pytest.mark.spec("APP-38")
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize(
+    ("before", "early"),
+    [("", []), ("import neolith.testing", ["neolith._boot"])],
+    ids=["alone", "after Boot's module"],
+)
+def test_the_deployer_s_module_may_replace_sqlite3(
+    site: Site, kind: str, before: str, early: list[str]
+) -> None:
+    """Neither ``sqlite3`` nor Boot's module is loaded before the deployer's,
+    and Boot takes ``sqlite3`` from Django's backend, so both use one."""
+    entry = {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": str(site.root / "desk.db"),
+    }
+    site.deployer({"DATABASES": {"desk": entry}}, below=_SWAP)
+    assert site.migrate().returncode == 0
+    shown = run(
+        site,
+        f"""
+        {before}
+        handler = load({kind!r})
+        import builtins
+        from django.db.backends.sqlite3 import base
+        show(said(handler), builtins.early, base.Database.Connection is builtins.first)
+        """,
+    )
+    assert shown == [_HANDLERS[kind], early, False]
+
+
 @pytest.mark.spec("APP-38")
 @pytest.mark.parametrize("kind", KINDS)
 def test_a_host_of_three_apps_holds_each(migrated: Site, kind: str) -> None:
@@ -760,8 +860,7 @@ def test_both_modules_in_one_process_serve_one_host(migrated: Site, kind: str) -
             get(found["wsgi"], "/count/"),
             asyncio.run(aget(found["asgi"], "/count/")),
             [
-                type(sys.modules[f"neolith.{{kind}}"].__spec__)
-                is importlib.machinery.ModuleSpec
+                type(sys.modules[f"neolith.{{kind}}"]) is type(sys)
                 for kind in found
             ],
         )

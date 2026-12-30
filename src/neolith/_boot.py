@@ -45,19 +45,16 @@ connection to a path that holds no file, or an empty one, and it judges a
 SQLite alias's state on a connection of its own before Django's connection
 to the alias reads any migration.
 
-The thread that builds the host waits for that thread. When a server module
-(``neolith.wsgi`` or ``neolith.asgi``) builds it, an import of either on the
-reading thread, such as by a migration, would wait for the build in turn;
-``neolith._entry`` asks ``reads_schema`` and refuses it.
+The thread that builds the host waits for that thread, so an import of a
+server module (``neolith.wsgi`` or ``neolith.asgi``) there is refused; Boot
+reports the refusal that ``neolith._reading`` kept.
 
-State the module owns (CONTRIBUTING K6): the kept outcome, behind one lock,
-and the threads Boot runs on while it runs (``_BOOTING``, ``_READING``).
+State the module owns (CONTRIBUTING K6): the kept outcome, behind one lock.
 """
 
 import contextlib
 import logging
 import os
-import sqlite3
 import threading
 from collections.abc import Mapping, Sequence
 from importlib import import_module
@@ -75,7 +72,7 @@ from django.db.migrations.recorder import MigrationRecorder
 from django.db.utils import load_backend
 from django.urls import resolve
 
-from neolith import _checks, _compat, _databases, _naming
+from neolith import _checks, _compat, _databases, _naming, _reading
 from neolith._context import UsageError
 from neolith._declaration import declaration_of
 
@@ -83,8 +80,6 @@ __all__ = [
     "boot",
     "boot_for_tests",
     "code_messages",
-    "keep_refusal",
-    "reads_schema",
     "schema_messages",
     "shadow_messages",
     "state_messages",
@@ -98,10 +93,6 @@ _LOCK: Final = threading.Lock()
 # URLconf or a migration module as it is imported, is refused instead of
 # waiting on the lock that Boot holds.
 _BOOTING: Final[set[int]] = set()
-# The thread that reads the schema, while it does, with the refusal of a server
-# module imported on it, until the read reports it. Only that thread changes or
-# reads its own entry.
-_READING: Final[dict[int, Exception | None]] = {}
 _SHOWN: Final = 300
 _NO_FILE: Final = (
     "the database is in memory, or nothing has created it yet (the migrate "
@@ -131,32 +122,8 @@ class _Kept:
 _kept: _Kept | None = None
 
 
-def reads_schema() -> bool:
-    """Whether this thread is the one Boot reads the schema on, which the
-    thread that builds the host waits for.
-    """
-    return threading.get_ident() in _READING
-
-
-def keep_refusal(error: Exception) -> None:
-    """Keep ``error``, the refusal of a server module imported on the reading
-    thread, so that Boot reports it whatever becomes of the exception: Python
-    3.12 drops one raised while an ``import`` statement looks at a module.
-    """
-    _READING[threading.get_ident()] = error
-
-
-def _kept_refusal() -> Exception | None:
-    """The refusal kept on this thread, which is then kept no longer."""
-    if not reads_schema():
-        return None
-    refused = _READING[threading.get_ident()]
-    _READING[threading.get_ident()] = None
-    return refused
-
-
 def _raise_kept() -> None:
-    refused = _kept_refusal()
+    refused = _reading.take()
     if refused is not None:
         raise refused
 
@@ -392,14 +359,13 @@ def schema_messages() -> list[checks.CheckMessage]:
 
     def read() -> None:
         _BOOTING.add(threading.get_ident())
-        _READING[threading.get_ident()] = None
         try:
-            outcome.append(_read(databases, hosted, undeclared))
+            with _reading.thread():
+                outcome.append(_read(databases, hosted, undeclared))
         except BaseException as error:  # handed to the caller's thread
             failure.append(error)
         finally:
             _BOOTING.discard(threading.get_ident())
-            _READING.pop(threading.get_ident(), None)
 
     thread = threading.Thread(target=read, name="neolith-boot")
     thread.start()
@@ -577,7 +543,7 @@ class _Loader(MigrationLoader):
         """Raise the kept refusal of a server module, if the migrations of the
         label loaded last imported one.
         """
-        refused = _kept_refusal()
+        refused = _reading.take()
         if refused is not None:
             raise _Broken(self._label, refused) from refused
 
@@ -752,7 +718,7 @@ def _recorded(
         rows = MigrationRecorder(connection).applied_migrations()
         _raise_kept()
     except Exception as error:
-        cause = _cause(_kept_refusal() or error)
+        cause = _cause(_reading.take() or error)
         return [
             checks.Error(
                 f"app {label}: database {alias} cannot be read: {cause}",
@@ -840,10 +806,13 @@ def _state(
             (entries,) = cursor.fetchone()
         _raise_kept()
     except Exception as error:
-        messages.append(_cannot_read(alias, _kept_refusal() or error))
+        messages.append(_cannot_read(alias, _reading.take() or error))
         return False
     finally:
         _close(wrapper, opened)
+        # One not reported above, because the alias was refused first, would
+        # be reported for whatever is read next.
+        _reading.take()
     if not entries:
         messages.append(
             checks.Error(f"database {alias}: {_NO_DATABASE}", id="neolith.E018")
@@ -852,22 +821,24 @@ def _state(
     return True
 
 
-def _opened_by(wrapper: Any) -> list[sqlite3.Connection]:  # noqa: ANN401
+def _opened_by(wrapper: Any) -> list[Any]:  # noqa: ANN401
     """Note every SQLite connection ``wrapper`` opens. Django's SQLite
     backend opens one, then runs its PRAGMAs on it, and drops it unclosed
     when one fails (a file that is not a database), before the wrapper holds
-    it; the list is how Boot reaches it.
+    it; the list is how Boot reaches it. The connection comes from the module
+    the backend itself uses, which a deployer may have put in the place of
+    ``sqlite3``.
     """
-    opened: list[sqlite3.Connection] = []
+    opened: list[Any] = []
     params = wrapper.get_connection_params
 
     def get_connection_params() -> dict[str, Any]:
         found: dict[str, Any] = params()
-        own = found.get("factory") or sqlite3.connect
+        own = found.get("factory") or wrapper.Database.connect
 
-        def factory(*args: Any, **kwargs: Any) -> sqlite3.Connection:  # noqa: ANN401
+        def factory(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
             kwargs.pop("factory", None)  # connect() hands its factory on
-            raw: sqlite3.Connection = own(*args, **kwargs)
+            raw = own(*args, **kwargs)
             opened.append(raw)
             return raw
 
@@ -878,7 +849,7 @@ def _opened_by(wrapper: Any) -> list[sqlite3.Connection]:  # noqa: ANN401
     return opened
 
 
-def _close(wrapper: Any, opened: Sequence[sqlite3.Connection] = ()) -> None:  # noqa: ANN401
+def _close(wrapper: Any, opened: Sequence[Any] = ()) -> None:  # noqa: ANN401
     """Close a connection of Boot's own, and every raw one in ``opened``.
     Django's SQLite backend leaves an in-memory database open on
     ``close()``, so the connection it holds is closed as well.

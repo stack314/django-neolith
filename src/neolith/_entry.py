@@ -43,13 +43,14 @@ import sys
 import threading
 from collections.abc import Callable, Sequence
 from importlib.machinery import ModuleSpec
+from types import ModuleType
 from typing import Any, Final
 
 import django
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 
-from neolith import _boot, _configure, _naming, host
+from neolith import _configure, _naming, _reading, host
 
 __all__ = ["application", "building", "configure", "set_up"]
 
@@ -72,17 +73,36 @@ _failed: BaseException | None = None
 _builds = False
 
 
-class _Building(ModuleSpec):
-    """The ``__spec__`` of a server module while its import runs.
+class _Building(ModuleType):
+    """A server module while its import runs.
 
     A second import of the module waits for Python's lock of it, which the
-    importing thread holds until its host has booted. Python first reads
-    ``_initializing`` of the spec, which says whether the import still runs and
-    which only the import system reads, so the thread that reads the schema is
-    refused at that read. Python 3.12 drops that refusal in an ``import``
-    statement and goes on without waiting; Boot reports it all the same
-    (``_boot.keep_refusal``). Every other thread waits, as for any module.
+    importing thread holds until its host has booted. Python first reads the
+    module's ``__spec__``, and of that ``_initializing``, which says whether
+    the import still runs. On the thread that reads the schema the first read
+    gives an ``_Asked``, which refuses the second. Python reads that flag for
+    other ends too, to word the error for a missing attribute and, from 3.14
+    on, for ``__annotations__``; those take the spec from the module's
+    namespace, where it stays Python's own. Every other thread waits, as for
+    any module.
     """
+
+    def __getattribute__(self, name: str) -> Any:  # noqa: ANN401
+        found = super().__getattribute__(name)
+        if name == "__spec__" and _reading.here():
+            return _Asked(found)
+        return found
+
+
+class _Asked(ModuleSpec):
+    """``spec`` for the thread that reads the schema: the same attributes, with
+    ``_initializing`` refused. Python 3.12 drops that refusal in an ``import``
+    statement and goes on without waiting; Boot reports it all the same
+    (``_reading.keep``).
+    """
+
+    def __init__(self, spec: ModuleSpec) -> None:
+        self.__dict__ = spec.__dict__
 
     def __getattribute__(self, name: str) -> Any:  # noqa: ANN401
         if name == "_initializing":
@@ -95,13 +115,13 @@ def building(name: str) -> None:
     until ``application`` has ended. The module calls this before anything else
     it does: an import that waits already cannot be refused.
     """
-    _reclass(name, ModuleSpec, _Building)
+    _reclass(name, ModuleType, _Building)
 
 
-def _reclass(name: str, was: type[ModuleSpec], to: type[ModuleSpec]) -> None:
-    spec = getattr(sys.modules.get(name), "__spec__", None)
-    if type(spec) is was:
-        spec.__class__ = to
+def _reclass(name: str, was: type[ModuleType], to: type[ModuleType]) -> None:
+    module = sys.modules.get(name)
+    if module is not None and type(module) is was:
+        module.__class__ = to
 
 
 def application[Handler](name: str, handler: Callable[[], Handler]) -> Handler:
@@ -119,7 +139,7 @@ def application[Handler](name: str, handler: Callable[[], Handler]) -> Handler:
         _refuse_reader()
         return _application(handler)
     finally:
-        _reclass(name, _Building, ModuleSpec)
+        _reclass(name, _Building, ModuleType)
 
 
 def _application[Handler](handler: Callable[[], Handler]) -> Handler:
@@ -152,13 +172,13 @@ def _refuse_reader() -> None:
     host is hosted before its Boot has ended. Boot reports the refusal of a
     server module's own build even when the code that met it caught it.
     """
-    if not _boot.reads_schema():
+    if not _reading.here():
         return
     try:
         _refuse_configured(_named())
     except ImproperlyConfigured as error:
         if _builds:
-            _boot.keep_refusal(error)
+            _reading.keep(error)
         raise
 
 
