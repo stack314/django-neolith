@@ -26,7 +26,7 @@ from decimal import Decimal
 from typing import Annotated, Any, Literal, Protocol, cast
 
 import pytest
-from hypothesis import assume, event, given, settings
+from hypothesis import event, given, settings
 from hypothesis import strategies as st
 from jsonschema import Draft202012Validator, FormatChecker, validators
 from jsonschema.exceptions import ValidationError as SchemaValidationError
@@ -1588,7 +1588,7 @@ def test_a_generated_value_is_written_as_its_own_serializer_writes_it(
     except ContractDefinitionError:
         return
     raw = data.draw(admitted_by(schema))
-    assume(_fits(schema, raw))
+    assert _fits(schema, raw)
     value = codec(found, record).read(json.dumps(raw).encode())
     text = check_request(found, found.actions["send"], value)
     assert _fits(schema, json.loads(text))
@@ -1758,7 +1758,7 @@ def test_whatever_is_sent_fits_the_description_and_reads_back_as_it_was_held(
 ) -> None:
     sender = codec(_REFERENCE, Reference)
     raw = data.draw(admitted_by(_REFERENCE_SCHEMA))
-    assume(_fits(_REFERENCE_SCHEMA, raw))
+    assert _fits(_REFERENCE_SCHEMA, raw)
     value = sender.read(json.dumps(raw).encode())
     # A value read from text that fits the description is always sent.
     untouched = sender.send(value, "the value")
