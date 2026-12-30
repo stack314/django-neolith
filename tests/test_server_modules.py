@@ -535,13 +535,22 @@ def test_a_migration_cannot_import_a_module_that_waits_for_the_build(
 @pytest.mark.spec("APP-1", "APP-16")
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("hit", KINDS)
+@pytest.mark.parametrize(
+    ("own", "where"),
+    [(True, "database desk"), (False, "app desk: database desk")],
+    ids=["state", "migrations"],
+)
 def test_other_code_boot_runs_as_it_reads_a_schema_is_refused_too(
-    site: Site, kind: str, hit: str
+    site: Site, kind: str, hit: str, own: bool, where: str
 ) -> None:
-    """Such as a receiver of Django's signal for a new connection."""
-    site.deployer()
-    assert site.migrate().returncode == 0
-    apps = app(
+    """Such as a receiver of Django's signal for a new connection. Boot opens
+    one of its own to judge the database's state, then Django's to read its
+    migrations. It reports the refusal for that database alone, with what else
+    it refuses."""
+    late = migrating(site, "")
+    site.deployer({"DATABASES": site.databases("desk", "late")})
+    assert site.migrate(DESK, late).returncode == 0
+    listens = app(
         site,
         "listens",
         f"""\
@@ -549,16 +558,71 @@ def test_other_code_boot_runs_as_it_reads_a_schema_is_refused_too(
             from django.db.backends.signals import connection_created
             connection_created.connect(self._opened)
 
-        def _opened(self, **kwargs):
-            import neolith.{hit}
+        def _opened(self, connection, **kwargs):
+            from django.db import connections
+            own = connection is not connections[connection.alias]
+            if connection.alias == "desk" and own is {own}:
+                import neolith.{hit}
         """,
     )
+    with (site.root / "deployer.py").open("a", encoding="utf-8") as module:
+        module.write("ROOT_URLCONF = 'missing'\n")
     script = _AGAIN.format(kind=kind, other=_OTHER[kind])
-    (name, text), same = run(site, script, apps=f"{DESK},{apps}")
+    (name, text), same = run(site, script, apps=f"{DESK},{late},{listens}")
     assert name == "ImproperlyConfigured"
-    refused = f"host: Boot failed: ImproperlyConfigured: {_CONFIGURED}"
-    assert refused in text.splitlines()
+    assert text.splitlines() == [
+        "host: the host cannot boot:",
+        "settings: ROOT_URLCONF missing cannot be imported: ModuleNotFoundError: "
+        "No module named 'missing'",
+        f"(neolith.E012) {where} cannot be read: ImproperlyConfigured: {_CONFIGURED}",
+    ]
     assert same == [True] * 6
+
+
+@pytest.mark.spec("APP-38")
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_migration_may_look_at_a_server_module_without_importing_it(
+    site: Site, kind: str
+) -> None:
+    """As code that goes through ``sys.modules`` does."""
+    apps = migrating(
+        site,
+        "import importlib.util, sys\n"
+        f"importlib.util.find_spec('neolith.{kind}')\n"
+        "[getattr(m, '__spec__', None) for m in [*sys.modules.values()]]\n"
+        "repr(sys.modules)\n",
+    )
+    site.deployer({"DATABASES": site.databases("desk", "late")})
+    assert site.migrate(DESK, apps).returncode == 0
+    shown = run(site, f"show(said(load({kind!r})))", apps=f"{DESK},{apps}")
+    assert shown == [_HANDLERS[kind]]
+
+
+@pytest.mark.spec("APP-38")
+def test_a_caught_import_stops_no_host_that_a_settings_module_builds(
+    site: Site,
+) -> None:
+    """No server module builds that host, so nothing waits: the refusal goes to
+    the migration alone, which catches it."""
+    apps = migrating(site, _IMPORTS["caught"].format(hit="wsgi"))
+    site.deployer({"DATABASES": site.databases("desk", "late")})
+    assert site.migrate(DESK, apps).returncode == 0
+    (site.root / "whole.py").write_text(
+        "from deployer import *\n"
+        "from neolith.host import build_settings\n"
+        f"globals().update(build_settings([{DESK!r}, {apps!r}], globals()))\n",
+        encoding="utf-8",
+    )
+    shown = run(
+        site,
+        """
+        from django.core.wsgi import get_wsgi_application
+        show(said(get_wsgi_application()))
+        """,
+        apps=None,
+        DJANGO_SETTINGS_MODULE="whole",
+    )
+    assert shown == ["WSGIHandler"]
 
 
 @pytest.mark.spec("APP-1", "APP-16")
@@ -695,7 +759,11 @@ def test_both_modules_in_one_process_serve_one_host(migrated: Site, kind: str) -
             builtins.runs,
             get(found["wsgi"], "/count/"),
             asyncio.run(aget(found["asgi"], "/count/")),
-            [type(sys.modules[f"neolith.{{kind}}"]) is type(sys) for kind in found],
+            [
+                type(sys.modules[f"neolith.{{kind}}"].__spec__)
+                is importlib.machinery.ModuleSpec
+                for kind in found
+            ],
         )
         """,
     )

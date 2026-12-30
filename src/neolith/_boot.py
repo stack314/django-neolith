@@ -146,6 +146,21 @@ def keep_refusal(error: Exception) -> None:
     _READING[threading.get_ident()] = error
 
 
+def _kept_refusal() -> Exception | None:
+    """The refusal kept on this thread, which is then kept no longer."""
+    if not reads_schema():
+        return None
+    refused = _READING[threading.get_ident()]
+    _READING[threading.get_ident()] = None
+    return refused
+
+
+def _raise_kept() -> None:
+    refused = _kept_refusal()
+    if refused is not None:
+        raise refused
+
+
 def _cause(error: BaseException) -> str:
     return _naming.cause(error, _SHOWN + 3)
 
@@ -380,9 +395,6 @@ def schema_messages() -> list[checks.CheckMessage]:
         _READING[threading.get_ident()] = None
         try:
             outcome.append(_read(databases, hosted, undeclared))
-            refused = _READING[threading.get_ident()]
-            if refused is not None:  # not by an app's migrations
-                raise refused
         except BaseException as error:  # handed to the caller's thread
             failure.append(error)
         finally:
@@ -530,8 +542,7 @@ class _Loader(MigrationLoader):
     no other app. A dependency on a label left out is dropped from the
     graph; it is still reported, from the migration's own declaration
     (``neolith.E013``). A label whose migrations import a server module on the
-    reading thread is broken, whatever became of the refusal in them; the graph
-    of the code, the first one read, judges it.
+    reading thread is broken, whatever became of the refusal in them.
     """
 
     def __init__(
@@ -564,12 +575,10 @@ class _Loader(MigrationLoader):
 
     def _judge(self) -> None:
         """Raise the kept refusal of a server module, if the migrations of the
-        label loaded last imported one. A loader that reads a database leaves
-        it to the end of the read: other code that ran there was refused.
+        label loaded last imported one.
         """
-        refused = _READING.get(threading.get_ident())
-        if refused is not None and self.connection is None:
-            _READING[threading.get_ident()] = None
+        refused = _kept_refusal()
+        if refused is not None:
             raise _Broken(self._label, refused) from refused
 
     @property
@@ -741,10 +750,12 @@ def _recorded(
     try:
         loader = _Loader(connection, broken)
         rows = MigrationRecorder(connection).applied_migrations()
+        _raise_kept()
     except Exception as error:
+        cause = _cause(_kept_refusal() or error)
         return [
             checks.Error(
-                f"app {label}: database {alias} cannot be read: {_cause(error)}",
+                f"app {label}: database {alias} cannot be read: {cause}",
                 id="neolith.E012",
             )
             for label in labels
@@ -827,8 +838,9 @@ def _state(
                 return False
             cursor.execute("SELECT count(*) FROM sqlite_master")
             (entries,) = cursor.fetchone()
+        _raise_kept()
     except Exception as error:
-        messages.append(_cannot_read(alias, error))
+        messages.append(_cannot_read(alias, _kept_refusal() or error))
         return False
     finally:
         _close(wrapper, opened)

@@ -32,8 +32,8 @@ is still being imported refuses it itself (``_Building``).
 The server modules leave ``sys.path`` and the host's log as they find them.
 
 State the module owns (CONTRIBUTING K6): the host the server modules built in
-this process, as the values of its two variables, and the first failure of
-that build, behind one lock.
+this process, as the values of its two variables, the first failure of that
+build, and whether a build runs, behind one lock.
 """
 
 import importlib
@@ -42,7 +42,7 @@ import re
 import sys
 import threading
 from collections.abc import Callable, Sequence
-from types import ModuleType
+from importlib.machinery import ModuleSpec
 from typing import Any, Final
 
 import django
@@ -67,22 +67,25 @@ _SHOWN: Final = 300
 _LOCK: Final = threading.RLock()
 _hosted: tuple[str, str] | None = None
 _failed: BaseException | None = None
+# Whether a server module's build runs, which the thread that reads the
+# schema asks without the lock.
+_builds = False
 
 
-class _Building(ModuleType):
-    """A server module while its import runs.
+class _Building(ModuleSpec):
+    """The ``__spec__`` of a server module while its import runs.
 
-    A second import of it waits for Python's lock of the module, which the
-    importing thread holds until its host has booted. Python reads the
-    module's ``__spec__`` first, which says whether the import still runs, so
-    the thread that reads the schema is refused at that read. Python 3.12
-    drops that refusal in an ``import`` statement and goes on without waiting;
-    Boot reports it all the same (``_boot.keep_refusal``). Every other thread
-    waits, as for any module.
+    A second import of the module waits for Python's lock of it, which the
+    importing thread holds until its host has booted. Python first reads
+    ``_initializing`` of the spec, which says whether the import still runs and
+    which only the import system reads, so the thread that reads the schema is
+    refused at that read. Python 3.12 drops that refusal in an ``import``
+    statement and goes on without waiting; Boot reports it all the same
+    (``_boot.keep_refusal``). Every other thread waits, as for any module.
     """
 
     def __getattribute__(self, name: str) -> Any:  # noqa: ANN401
-        if name == "__spec__":
+        if name == "_initializing":
             _refuse_reader()
         return super().__getattribute__(name)
 
@@ -92,16 +95,13 @@ def building(name: str) -> None:
     until ``application`` has ended. The module calls this before anything else
     it does: an import that waits already cannot be refused.
     """
-    _reclass(name, ModuleType, _Building)
+    _reclass(name, ModuleSpec, _Building)
 
 
-def _reclass(name: str, was: type[ModuleType], to: type[ModuleType]) -> None:
-    """Python lets a module's class be set to a subclass of its own; a module of
-    another class, such as one that is imported lazily, is left as it is.
-    """
-    module = sys.modules.get(name)
-    if type(module) is was:
-        module.__class__ = to
+def _reclass(name: str, was: type[ModuleSpec], to: type[ModuleSpec]) -> None:
+    spec = getattr(sys.modules.get(name), "__spec__", None)
+    if type(spec) is was:
+        spec.__class__ = to
 
 
 def application[Handler](name: str, handler: Callable[[], Handler]) -> Handler:
@@ -119,17 +119,18 @@ def application[Handler](name: str, handler: Callable[[], Handler]) -> Handler:
         _refuse_reader()
         return _application(handler)
     finally:
-        _reclass(name, _Building, ModuleType)
+        _reclass(name, _Building, ModuleSpec)
 
 
 def _application[Handler](handler: Callable[[], Handler]) -> Handler:
-    global _failed, _hosted
+    global _builds, _failed, _hosted
     with _LOCK:
         if _failed is not None:
             raise _failed
         _refuse_nested()
         named = _named()
         _refuse_configured(named)
+        _builds = True
         try:
             if _hosted is None:
                 apps, module = named
@@ -138,6 +139,8 @@ def _application[Handler](handler: Callable[[], Handler]) -> Handler:
         except BaseException as error:
             _failed = error
             raise
+        finally:
+            _builds = False
         _hosted = named
         return built
 
@@ -146,14 +149,16 @@ def _refuse_reader() -> None:
     """Refuse an import on the thread that reads the schema, before it waits for
     the thread that waits for it. Settings exist by then, so the rows for the
     variables and for configured settings judge it; no lock is needed, since no
-    host is hosted before its Boot has ended.
+    host is hosted before its Boot has ended. Boot reports the refusal of a
+    server module's own build even when the code that met it caught it.
     """
     if not _boot.reads_schema():
         return
     try:
         _refuse_configured(_named())
     except ImproperlyConfigured as error:
-        _boot.keep_refusal(error)
+        if _builds:
+            _boot.keep_refusal(error)
         raise
 
 
