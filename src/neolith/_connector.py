@@ -60,6 +60,7 @@ import inspect
 import json
 import logging
 import os
+import sys
 import types
 import typing
 import warnings
@@ -95,9 +96,11 @@ _TRANSPORT_KINDS = frozenset({"unavailable", "timeout"})
 # to connect, in seconds (ADR 0031 Decision 5, after ADR 0028's per address).
 SHARE_FLOOR = 2.0
 # Where this package's own frames are, which a warning about the calling code
-# skips. Python compares it as a plain string, so without the separator at its
-# end it would also match a package whose name starts with this one's.
-_PACKAGE = os.path.join(os.path.dirname(__file__), "")
+# skips. Python compares it with the file each frame's code was compiled from,
+# which is not ``__file__`` in a package compiled elsewhere; and as a plain
+# string, so without the separator at its end it would also match a package
+# whose name starts with this one's.
+_PACKAGE = os.path.join(os.path.dirname(sys._getframe().f_code.co_filename), "")
 
 
 @final
@@ -877,19 +880,27 @@ class Connector:
         Every such call issues the warning: Python's filters decide how often
         it is shown, and whether it is raised. The message holds nothing that
         differs between two calls of one action from one line, since Python
-        shows each new text again.
+        shows each new text again. Only the warning itself is raised from
+        here: a failure to show it, such as a closed standard error, is not
+        the call's.
         """
         try:
             asyncio.get_running_loop()
         except RuntimeError:
             return
-        warnings.warn(
-            f"{self._contract.identity}, action {action.name!r}: a connector call "
-            "made in a thread whose event loop is running blocks that loop until "
-            "the call ends; make the call through asgiref.sync.sync_to_async",
-            _context.BlockingCallWarning,
-            skip_file_prefixes=(_PACKAGE,),
-        )
+        try:
+            warnings.warn(
+                f"{self._contract.identity}, action {action.name!r}: a connector "
+                "call made in a thread whose event loop is running blocks that "
+                "loop until the call ends; make the call through "
+                "asgiref.sync.sync_to_async",
+                _context.BlockingCallWarning,
+                skip_file_prefixes=(_PACKAGE,),
+            )
+        except _context.BlockingCallWarning:
+            raise
+        except Exception:  # noqa: S110
+            pass
 
     def _route(
         self, action: Action, text: bytes, sent: Sent

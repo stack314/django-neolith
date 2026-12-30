@@ -13,11 +13,15 @@ conformance case covers it (Decision 7).
 
 import asyncio
 import contextlib
+import io
 import linecache
+import logging
 import os
 import socket
+import types
 import warnings
 from collections.abc import Awaitable, Callable, Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -31,6 +35,7 @@ from neolith import (
     ContractError,
     Principal,
     UsageError,
+    _connector,
     _context,
     command_scope,
     connect,
@@ -134,6 +139,16 @@ def _on_a_loop(call: Callable[[], object]) -> object:
     return asyncio.run(main())
 
 
+def _shows_on(stream: io.StringIO) -> Callable[..., None]:
+    """A hook that writes each warning to ``stream``, as Python's does to
+    standard error."""
+
+    def show(message: object, *args: object) -> None:
+        stream.write(str(message))
+
+    return show
+
+
 def _facts(outcome: object) -> object:
     if isinstance(outcome, ContractError):
         return type(outcome), outcome.kind, outcome.message, outcome.data
@@ -146,8 +161,11 @@ def _facts(outcome: object) -> object:
 @pytest.mark.parametrize("n", [3, -1], ids=["reply", "error"])
 @pytest.mark.parametrize("connected", [_in_process, _over_http])
 def test_a_call_in_a_coroutine_is_reported_at_its_line_and_keeps_its_outcome(
-    connected: Callable[[], contextlib.AbstractContextManager[Any]], n: int
+    connected: Callable[[], contextlib.AbstractContextManager[Any]],
+    n: int,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level(logging.DEBUG, logger="neolith")
     outcomes: list[object] = []
 
     async def main() -> None:
@@ -165,6 +183,8 @@ def test_a_call_in_a_coroutine_is_reported_at_its_line_and_keeps_its_outcome(
     assert report.category is BlockingCallWarning
     assert str(report.message) == REPORT
     assert _at(report) == (__file__, "outcomes.append(desk.ask(Ask(n=n)))")
+    # One report in one place: nothing is logged beside it (Decision 2).
+    assert [r for r in caplog.records if r.name.startswith("neolith")] == []
     direct, plain = map(_facts, outcomes)
     assert direct == plain
     assert direct == (
@@ -248,6 +268,34 @@ def test_a_package_whose_name_starts_with_neolith_is_calling_code() -> None:
     with _root():
         [report] = _reported(lambda: _on_a_loop(lambda: module["bill"](desk, Ask())))
     assert (report.filename, report.lineno) == (billing, 2)
+
+
+def test_a_package_compiled_elsewhere_is_still_skipped() -> None:
+    """Python compares the prefix with the file a frame's code was compiled
+    from. In a copy of the package shipped as bytecode, that is the directory
+    of the build, and the report is still at the caller's line."""
+    source = Path(_connector.__file__).read_text(encoding="utf-8")
+    built = os.path.join(os.sep, "build", "neolith", "_connector.py")
+    moved = types.ModuleType("neolith._moved")
+    moved.__file__ = _connector.__file__
+    exec(compile(source, built, "exec"), vars(moved))  # noqa: S102
+    desk = moved.Connector(Desk, InProcess(Desk, Clerk(), app="desk"))
+    with _root():
+        [report] = _reported(lambda: _on_a_loop(lambda: desk.ask(Ask())))
+    assert report.filename == __file__
+
+
+def test_an_action_handed_to_the_loop_is_reported_at_asyncios_line() -> None:
+    """No calling code is on the stack: asyncio itself makes the call."""
+    desk = _connected()
+
+    async def main() -> None:
+        asyncio.get_running_loop().call_soon(desk.ask, Ask())
+        await asyncio.sleep(0)
+
+    with _root():
+        [report] = _reported(lambda: asyncio.run(main()))
+    assert report.filename == asyncio.events.__file__
 
 
 def test_djangos_switch_for_its_own_guard_changes_nothing(
@@ -335,6 +383,26 @@ def test_a_filter_that_raises_the_report_stops_the_call_before_any_step() -> Non
     with warnings.catch_warnings():
         warnings.simplefilter("error", BlockingCallWarning)
         asyncio.run(main())
+
+
+def test_a_report_that_cannot_be_shown_does_not_fail_the_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Python writes it to standard error, which raises when that is a closed
+    file. The call keeps its outcome (Decision 1)."""
+    clerk = Clerk()
+    desk = _connected(clerk)
+    closed = io.StringIO()
+    closed.close()
+
+    async def main() -> object:
+        return desk.ask(Ask(n=3))
+
+    with _root(), warnings.catch_warnings():
+        warnings.simplefilter("always", BlockingCallWarning)
+        monkeypatch.setattr(warnings, "showwarning", _shows_on(closed))
+        assert asyncio.run(main()) == Told(n=3)
+    assert clerk.asked == 1
 
 
 def test_a_call_in_no_scope_is_reported_and_then_refused() -> None:
