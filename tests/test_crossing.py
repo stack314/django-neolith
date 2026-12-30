@@ -18,7 +18,7 @@ from typing import Annotated, Any, Protocol, cast
 
 import pydantic.plugin._loader
 import pytest
-from hypothesis import assume, given
+from hypothesis import given
 from hypothesis import strategies as st
 from jsonschema import Draft202012Validator
 from pydantic import (
@@ -1404,10 +1404,9 @@ def _declare_request(record: type[BaseModel]) -> tuple[Contract, dict[str, Any]]
 def _crosses(
     found: Contract, record: type[BaseModel], schema: dict[str, Any], value: object
 ) -> None:
-    # The generator follows the description as JSON Schema reads it, which
-    # leaves out the rules the description cannot state (CON-40), such as a
-    # timestamp's year in UTC.
-    assume(_fits(schema, value))
+    # The generator also keeps the rules the description cannot state
+    # (CON-40), such as a timestamp's year in UTC.
+    assert _fits(schema, value)
     sent = codec(found, record).read(json.dumps(value).encode())
     text = check_request(found, found.actions["send"], sent)
     Draft202012Validator(schema, format_checker=_FORMAT_CHECKER).validate(

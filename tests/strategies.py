@@ -230,6 +230,7 @@ class _Descriptions:
         )
         least, most = _sizes(schema, "minProperties", "maxProperties", entered)
         names = schema.get("propertyNames", {})
+        _only(names, "enum", "minLength", "maxLength")
         if "enum" in names:
             if least > len(names["enum"]):
                 raise ValueError(f"no map fits {dict(schema)!r}")
@@ -289,8 +290,10 @@ def _integers(schema: Mapping[str, Any]) -> st.SearchStrategy[int]:
     if "exclusiveMaximum" in schema:
         most = min(most, math.ceil(schema["exclusiveMaximum"]) - 1)
     step = schema.get("multipleOf", 1)
-    if type(step) is not int or step < 1:
+    # A whole step declared as a float is written as one: 2.0.
+    if type(step) not in (int, float) or step < 1 or step % 1:
         raise _unknown(schema)
+    step = int(step)
     return st.integers(-(-least // step), most // step).map(lambda n: n * step)
 
 
