@@ -1,6 +1,11 @@
 """Neolith: deploy Django apps, not Django projects."""
 
-from neolith._context import CallContext, Principal, UsageError
+from neolith._context import (
+    BlockingCallWarning,
+    CallContext,
+    Principal,
+    UsageError,
+)
 from neolith._contracts import (
     Action,
     Contract,
@@ -18,6 +23,7 @@ from neolith.callers import CredentialRefused
 __all__ = [
     "Action",
     "Binary",
+    "BlockingCallWarning",
     "CallContext",
     "Connector",
     "Contract",

@@ -1,6 +1,7 @@
 # 0040. A connector call made on a running event loop is reported, from 0.2.0, with a warning of neolith's own that names `sync_to_async`, and is not refused
 
-- **Status:** Proposed
+- **Status:** Accepted
+- **Accepted:** 2026-12-30
 - **Date:** 2026-12-22
 - **Answers:** [0028](0028-the-http-transport-uses-the-standard-library-only.md)'s open question 5 (Decisions 1 to 7 here; Decision 7 declines the spec 02 requirement that question expected).
 - **Narrows:** nothing. The report changes no outcome of a call and no order of checks (only a filter that an adopter sets to raise it does, Decision 4), so the sentences of 0017, 0023 and 0028 quoted below stand as written.
@@ -179,7 +180,7 @@ One pull request, into `release/0.2.0`. It marks this record Accepted and closes
 **`feat: warn on a connector call made on a running event loop`**
 
 - `src/neolith/_connector.py`: the report at the start of `Connector._call` (Decisions 1, 3 and 4). `src/neolith/_context.py`: the class `BlockingCallWarning`, beside `UsageError`. `src/neolith/__init__.py`: the export (Decision 2).
-- `docs/django-host.md`: the paragraph "Calls from async code" and the list of the host's cases (Consequences). The API reference lists the new name from its docstring.
+- `docs/django-host.md`: the paragraph "Calls from async code" and the list of the host's cases (Consequences). `docs/site/limits.md`: the limit on a direct call says that the call is reported. `scripts/docs.py`: the new name, in the reference's group of errors, so that the API reference lists it from its docstring.
 - Tests, all of the implementation, none of the conformance suite (Decision 7):
   - a direct call in a coroutine is reported with the category, the message and the calling test's file and line, and has the outcome it has without the report, in-process and over HTTP;
   - no report from a sync caller, in a request or in a command scope, or through `sync_to_async` in either `thread_sensitive` mode; a report from a command scope opened in a coroutine;
@@ -189,7 +190,7 @@ One pull request, into `release/0.2.0`. It marks this record Accepted and closes
   - an async view is reported under WSGI and under ASGI; a call an action makes in-process inside a reported call is reported at its own line;
   - a call from a package whose name starts with `neolith`, such as `neolith_billing`, is reported at its own line;
   - with `DJANGO_ALLOW_ASYNC_UNSAFE` set, the report is unchanged.
-- The test host (`tests/host_apps/web/views.py`, `tests/host_apps/web/principals.py`, `tests/request_site.py`), the tests that drive it (`tests/test_request_root.py`, `tests/test_request_principal.py`) and the tests that call in a coroutine themselves (`tests/test_command_scope.py`): as Consequences says.
+- The test host (`tests/host_apps/web/views.py`, `tests/host_apps/web/principals.py`), the tests that drive it (`tests/test_request_root.py`, `tests/test_request_principal.py`) and the tests that call in a coroutine themselves (`tests/test_command_scope.py`): as Consequences says.
 - No specification file, no requirement ID, no check id.
 - Changelog, under Added: a connector call made in a thread whose event loop is running issues the warning `neolith.BlockingCallWarning`, which names `sync_to_async`; the call's outcome is unchanged.
 

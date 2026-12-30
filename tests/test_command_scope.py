@@ -31,6 +31,7 @@ from hypothesis import strategies as st
 
 import neolith
 from neolith import (
+    BlockingCallWarning,
     CallContext,
     ContractError,
     Principal,
@@ -442,7 +443,7 @@ def test_an_async_generator_closed_in_its_task_restores_the_enclosing_scope() ->
             async for _ in found:
                 break
             await found.aclose()
-            return _quote().caller
+            return (await sync_to_async(_quote)()).caller
 
     assert asyncio.run(main()) == "stock"
 
@@ -477,7 +478,7 @@ def test_an_async_generator_broken_out_of_is_reported_and_its_scope_refused(
             for _ in range(5):
                 await asyncio.sleep(0)  # the loop closes the generator
             with pytest.raises(UsageError, match="has ended") as raised:
-                couriers.quote(Sku(sku="ab"))
+                await sync_to_async(couriers.quote)(Sku(sku="ab"))
             refused.append(raised.value)
 
     # The stock block's exit finds the closed web scope current: reported.
@@ -960,7 +961,8 @@ def test_a_command_scope_in_a_coroutine_reaches_the_work_that_copies_its_context
     async def main() -> list[object]:
         found: list[object] = []
         with command_scope("web"):
-            found.append(_quote().caller)
+            with pytest.warns(BlockingCallWarning):
+                found.append(_quote().caller)  # in the coroutine itself
             found.append((await asyncio.to_thread(_quote)).caller)
             found.append((await sync_to_async(_quote)()).caller)
             task = asyncio.ensure_future(_late())
@@ -971,7 +973,7 @@ def test_a_command_scope_in_a_coroutine_reaches_the_work_that_copies_its_context
         await asyncio.sleep(0)
         await asyncio.sleep(0)
         try:
-            return _quote().caller
+            return (await sync_to_async(_quote)()).caller
         except UsageError as error:
             return error
 
@@ -989,7 +991,7 @@ def test_concurrent_tasks_each_call_as_their_own_scope() -> None:
         with command_scope(label):
             for _ in range(3):
                 await asyncio.sleep(0)
-                found.append(_quote().caller)
+                found.append((await sync_to_async(_quote)()).caller)
         return found
 
     async def main() -> list[list[str | None]]:
