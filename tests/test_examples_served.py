@@ -78,15 +78,16 @@ def variables() -> dict[str, str]:
 
 def command(server: str) -> list[str]:
     """The guide's one command that starts ``server``, on a free port, with
-    the program that the ``test`` group installed beside this Python."""
+    the program installed beside this Python and no other on ``PATH``, which
+    may be another version than the ``test`` group's."""
     [line] = [line for line in _guide_lines() if line.startswith(f"{server} ")]
     words = shlex.split(line)
     assert APPLICATIONS[server] in words, line
     line, ports = re.subn(rf"\b{PORT}\b", "0", line)
     assert ports == 1, line
-    places = [sysconfig.get_path("scripts"), os.environ.get("PATH", "")]
-    program = shutil.which(server, path=os.pathsep.join(places))
-    assert program, f"{server} is not installed; the test group names it"
+    scripts = sysconfig.get_path("scripts")
+    program = shutil.which(server, path=scripts)
+    assert program, f"no {server} in {scripts}; the test group installs it"
     return [program, *shlex.split(line)[1:]]
 
 

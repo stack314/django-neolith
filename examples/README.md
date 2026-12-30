@@ -33,7 +33,7 @@ The first answers `{"isbn": "9780486284736", "name": "Frankenstein", "copies_fre
 export EXAMPLE_LENDING_SECRET=$(python -c 'import secrets; print(secrets.token_urlsafe(32))')
 ```
 
-In the first terminal:
+Holds stay in `.data`, so stop the attached host and remove that directory first; the copies are then as at the start. In the first terminal:
 
 ```
 neolith migrate catalog --settings hosts.catalog_alone
@@ -136,7 +136,7 @@ or an ASGI server, such as uvicorn:
 uvicorn neolith.asgi:application --host 127.0.0.1 --port 8000
 ```
 
-Neither comes with neolith; install the one you use. The two requests of the attached part give the same answers under each. A host that is refused, such as one whose migrate step was left out, answers no request: both servers print the refusal and end. The [host notes](../docs/django-host.md#serving-in-production) say what other servers need to end then, uvicorn with several workers among them.
+Neither comes with neolith; install the one you use. Holds stay in `.data`, so remove it and run the migrate step again before each server; the two requests of the attached part then give the same answers under each. A host that is refused, such as one whose migrate step was left out, answers no request: both servers print the refusal and end. The [host notes](../docs/django-host.md#serving-in-production) say what other servers need to end then, uvicorn with several workers among them.
 
 The detached hosts are served the same way, each with its own apps, its own module and the `EXAMPLE_` variables it reads.
 
